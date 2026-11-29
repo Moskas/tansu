@@ -118,7 +118,9 @@ Mouse input follows ranger:
 - On the header, a click on a tab goes to that tab, a click on `‹` or `›` to the nearest tab
   hidden on that side, and the wheel steps through tabs.
 
-A click closes the help overlay; the mouse is ignored while the command line is open. Set
+When the help overlay is taller than the terminal it scrolls: `j`/`k`, the arrows, `<C-d>`/`<C-u>`,
+`<C-f>`/`<C-b>`, `<PageDown>`/`<PageUp>`, `g`/`G` and the wheel move it, and any other key
+or a click closes it. The mouse is ignored while the command line is open. Set
 `mouse_enabled = false` to leave the mouse to the terminal.
 
 ## Marking

@@ -600,9 +600,50 @@ fn help_overlay_lists_bindings_and_closes_on_any_key() {
   assert!(text.contains("Help"));
   assert!(text.contains("<C-d>"));
   assert!(text.contains("Toggle hidden files"));
-  press(&mut app, "j");
+  press(&mut app, "l");
   assert!(!app.show_help);
   assert_eq!(selected(&app), "alpha", "closing key is not also an action");
+}
+
+#[test]
+fn help_overlay_scrolls_when_it_does_not_fit() {
+  let (_tmp, work) = fixture();
+  let mut app = new_app(&work);
+  press(&mut app, "?");
+  let first = render(&app).join("\n");
+  assert!(first.contains("Help"));
+  assert!(
+    first.contains(" 1-"),
+    "position shown when the list does not fit"
+  );
+
+  press(&mut app, "j");
+  assert!(app.show_help, "j scrolls instead of closing");
+  assert_eq!(app.help_scroll, 1);
+  assert_ne!(render(&app).join("\n"), first);
+  press(&mut app, "k");
+  press(&mut app, "k");
+  assert_eq!(app.help_scroll, 0, "does not scroll above the top");
+
+  press(&mut app, "G");
+  let max = app.help_scroll;
+  assert!(max > 0);
+  press(&mut app, "j");
+  assert_eq!(app.help_scroll, max, "does not scroll past the end");
+  let last = render(&app).join("\n");
+  assert_ne!(last, first, "the end of the list differs from its start");
+  press(&mut app, "g");
+  assert_eq!(app.help_scroll, 0);
+
+  mouse(&mut app, MouseEventKind::ScrollDown, CURRENT_X, FIRST_ROW);
+  assert_eq!(app.help_scroll, 3);
+  assert!(app.show_help, "the wheel does not close the overlay");
+
+  press(&mut app, "<Esc>");
+  assert!(!app.show_help);
+  press(&mut app, "?");
+  assert_eq!(app.help_scroll, 0, "reopening starts at the top");
+  assert_eq!(selected(&app), "alpha");
 }
 
 #[test]

@@ -423,6 +423,8 @@ pub struct App {
   /// Order of entries in every listing; directories always come first.
   pub sort: SortKey,
   pub show_help: bool,
+  /// First binding shown in the help overlay, when it does not fit on screen.
+  pub help_scroll: usize,
   /// The `:` command line, while it is open.
   pub console: Option<LineEditor>,
   /// Lines run from the command line, recalled with `<Up>` and `<Down>`.
@@ -519,6 +521,7 @@ impl App {
       cwd: start.clone(),
       cwd_symlinks: HashSet::new(),
       show_help: false,
+      help_scroll: 0,
       console: None,
       history: History::default(),
       confirm: None,
@@ -906,9 +909,11 @@ impl App {
       return;
     }
     if self.show_help {
-      // Any key closes the help overlay.
-      self.show_help = false;
-      self.keymap.reset();
+      // Scrolling keys move the list; any other key closes the overlay.
+      if !self.scroll_help_key(key) {
+        self.show_help = false;
+        self.keymap.reset();
+      }
       return;
     }
     if self.console.is_some() {
@@ -975,7 +980,12 @@ impl App {
       return;
     }
     if self.show_help {
-      // Any click closes the help overlay, like any key.
+      // The wheel scrolls the help overlay; any click closes it, like any other key.
+      match ev.kind {
+        MouseEventKind::ScrollUp => self.scroll_help(-3),
+        MouseEventKind::ScrollDown => self.scroll_help(3),
+        _ => {}
+      }
       if matches!(ev.kind, MouseEventKind::Down(_)) {
         self.show_help = false;
         self.keymap.reset();
@@ -1862,6 +1872,39 @@ impl App {
   }
 
   /// Keys while the task popup is up. It is modal: other keys do nothing.
+  /// Scrolls the help overlay for `key`, or returns false when it is not a scrolling key.
+  fn scroll_help_key(&mut self, key: Key) -> bool {
+    let page = crate::ui::help::page_rows(self, self.screen_height()).max(1) as isize;
+    let ctrl = key.mods == KeyModifiers::CONTROL;
+    let plain = key.mods.is_empty() || key.mods == KeyModifiers::SHIFT;
+    let delta = match key.code {
+      KeyCode::Char('j') | KeyCode::Down if plain => 1,
+      KeyCode::Char('k') | KeyCode::Up if plain => -1,
+      KeyCode::Char('d') if ctrl => page / 2,
+      KeyCode::Char('u') if ctrl => -page / 2,
+      KeyCode::Char('f') if ctrl => page,
+      KeyCode::Char('b') if ctrl => -page,
+      KeyCode::PageDown if plain => page,
+      KeyCode::PageUp if plain => -page,
+      KeyCode::Char('g') | KeyCode::Home if plain => isize::MIN,
+      KeyCode::Char('G') | KeyCode::End if plain => isize::MAX,
+      _ => return false,
+    };
+    self.scroll_help(delta);
+    true
+  }
+
+  /// Moves the help overlay `delta` bindings, within what it can scroll.
+  fn scroll_help(&mut self, delta: isize) {
+    let max = crate::ui::help::max_scroll(self, self.screen_height());
+    self.help_scroll = self.help_scroll.saturating_add_signed(delta).min(max);
+  }
+
+  /// Terminal height, as last given to [`App::set_size`].
+  fn screen_height(&self) -> u16 {
+    (self.rows as u16).saturating_add(crate::ui::layout::CHROME_ROWS)
+  }
+
   fn tasks_key(&mut self, key: Key) {
     if key
       .mods
@@ -2731,7 +2774,10 @@ impl App {
         };
         self.set_info(format!("preview shows {mode}"));
       }
-      Action::ToggleHelp => self.show_help = !self.show_help,
+      Action::ToggleHelp => {
+        self.show_help = !self.show_help;
+        self.help_scroll = 0;
+      }
       Action::CommandLine => {
         self.keymap.reset();
         self.console = Some(LineEditor::new());
