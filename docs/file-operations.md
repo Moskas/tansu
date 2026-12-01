@@ -88,8 +88,11 @@ what they point to. `:delete` and `:trash` ask the same way.
 
 The trash is the freedesktop.org home trash (`$XDG_DATA_HOME/Trash`, usually
 `~/.local/share/Trash`), so desktop file managers and `trash-restore` can restore what tansu
-trashed. Entries are renamed into it, never copied: one on another filesystem than the trash
-is refused, and `dD` has to be used instead.
+trashed. Entries on another local volume go into that volume's own trash
+(`$topdir/.Trash/$uid` when an administrator made a shared `.Trash` with the sticky bit,
+`$topdir/.Trash-$uid` otherwise), as the specification asks. Entries are renamed, never
+copied: network shares, phones and filesystems without a trash (`tmpfs`) are refused, and
+`dD` has to be used instead.
 
 `md` opens the command line as `mkdir ` and `mf` as `touch `. The name may contain spaces and
 `/`, and a leading `~` is the home directory, as in `:cd`; missing parent directories are

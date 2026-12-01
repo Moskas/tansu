@@ -2215,3 +2215,345 @@ fn bulk_edit_rejects_bad_names() {
     "`c` is given twice"
   );
 }
+
+mod mounts {
+  use std::path::{Path, PathBuf};
+
+  use tansu::fs::mounts::{
+    Backend, GvfsMount, MountOp, Sources, Step, VolumeKind, build, classify, parse_gio_list,
+    parse_lsblk, parse_mountinfo, plan,
+  };
+
+  /// Lines from a real system: btrfs subvolumes of one disk, NTFS and btrfs data disks, an
+  /// sshfs share on a systemd automount point and an idle automount point, gvfs, pseudo
+  /// filesystems. Plus a USB stick with a space in its label.
+  const MOUNTINFO: &str = "\
+24 1 0:27 /@ / rw,noatime shared:1 - btrfs /dev/nvme1n1p3 rw,ssd,subvol=/@
+25 24 0:27 /@home /home rw,noatime shared:2 - btrfs /dev/nvme1n1p3 rw,ssd,subvol=/@home
+26 24 0:27 /@nix /nix rw,noatime shared:3 - btrfs /dev/nvme1n1p3 rw,ssd,subvol=/@nix
+27 24 0:5 / /proc rw,nosuid,nodev,noexec,relatime shared:4 - proc proc rw
+28 24 0:25 / /run rw,nosuid,nodev shared:5 - tmpfs tmpfs rw,mode=755
+29 24 259:1 / /boot rw,relatime shared:6 - vfat /dev/nvme1n1p1 rw,fmask=0077
+30 24 8:1 / /media/Data rw,relatime shared:7 - btrfs /dev/sda1 rw
+31 24 8:17 / /media/GamesII rw,relatime shared:8 - ntfs3 /dev/sdb1 rw,uid=1000
+37 24 0:32 / /media/Laffey rw,relatime shared:21 - autofs systemd-1 rw,fd=166,direct
+46 24 0:44 / /media/Shared rw,relatime shared:24 - autofs systemd-1 rw,fd=168,direct
+200 46 0:85 / /media/Shared rw,nosuid,nodev,noatime shared:404 - fuse.sshfs moskas@laffey:/mnt/disk2 rw,user_id=0
+393 28 0:83 / /run/user/1000/gvfs rw,nosuid,nodev,relatime shared:709 - fuse.gvfsd-fuse gvfsd-fuse rw,user_id=1000
+400 28 8:33 / /run/media/me/USB\\040STICK rw,nosuid,nodev,relatime shared:710 - vfat /dev/sdc1 ro,uid=1000
+";
+
+  const LSBLK: &str = r#"NAME="sda" PATH="/dev/sda" PKNAME="" TYPE="disk" FSTYPE="" LABEL="" PARTLABEL="" SIZE="1000204886016" RM="0" HOTPLUG="0" RO="0" MOUNTPOINTS="" MODEL="ST1000DM010-2EP102"
+NAME="sda1" PATH="/dev/sda1" PKNAME="sda" TYPE="part" FSTYPE="btrfs" LABEL="Linux Data" PARTLABEL="" SIZE="1000203091968" RM="0" HOTPLUG="0" RO="0" MOUNTPOINTS="/media/Data" MODEL=""
+NAME="sdb1" PATH="/dev/sdb1" PKNAME="sdb" TYPE="part" FSTYPE="ntfs" LABEL="Gry II" PARTLABEL="" SIZE="1000203091968" RM="0" HOTPLUG="0" RO="0" MOUNTPOINTS="/media/GamesII" MODEL=""
+NAME="sdc" PATH="/dev/sdc" PKNAME="" TYPE="disk" FSTYPE="" LABEL="" PARTLABEL="" SIZE="16008609792" RM="1" HOTPLUG="1" RO="0" MOUNTPOINTS="" MODEL="Flash Disk"
+NAME="sdc1" PATH="/dev/sdc1" PKNAME="sdc" TYPE="part" FSTYPE="vfat" LABEL="USB STICK" PARTLABEL="" SIZE="16007561216" RM="0" HOTPLUG="0" RO="0" MOUNTPOINTS="/run/media/me/USB\x20STICK" MODEL=""
+NAME="sdc2" PATH="/dev/sdc2" PKNAME="sdc" TYPE="part" FSTYPE="exfat" LABEL="" PARTLABEL="Spare" SIZE="1048576" RM="0" HOTPLUG="0" RO="0" MOUNTPOINTS="" MODEL=""
+NAME="zram0" PATH="/dev/zram0" PKNAME="" TYPE="disk" FSTYPE="swap" LABEL="zram0" PARTLABEL="" SIZE="16652435456" RM="0" HOTPLUG="0" RO="0" MOUNTPOINTS="[SWAP]" MODEL=""
+NAME="nvme1n1p1" PATH="/dev/nvme1n1p1" PKNAME="nvme1n1" TYPE="part" FSTYPE="vfat" LABEL="" PARTLABEL="" SIZE="536870912" RM="0" HOTPLUG="0" RO="0" MOUNTPOINTS="/boot" MODEL=""
+NAME="nvme1n1p3" PATH="/dev/nvme1n1p3" PKNAME="nvme1n1" TYPE="part" FSTYPE="btrfs" LABEL="" PARTLABEL="" SIZE="991076286464" RM="0" HOTPLUG="0" RO="0" MOUNTPOINTS="/nix/store\x0a/nix\x0a/home\x0a/" MODEL=""
+"#;
+
+  /// Shaped like `gio mount -li`: a mounted phone, and a camera plugged in but not mounted.
+  const GIO: &str = "\
+Drive(0): Samsung SSD 970 EVO Plus 1TB
+  Type: GProxyDrive (GProxyVolumeMonitorUDisks2)
+  Volume(0): 999 GB Volume
+    Type: GProxyVolume (GProxyVolumeMonitorUDisks2)
+    can_mount=0
+    Mount(0): 999 GB Volume -> file:///media/Win11
+      Type: GProxyMount (GProxyVolumeMonitorUDisks2)
+Volume(0): Pixel 7
+  Type: GProxyVolume (GProxyVolumeMonitorMTP)
+  activation_root=mtp://Google_Pixel_7_1A2B3C/
+  Mount(0): Pixel 7 -> mtp://Google_Pixel_7_1A2B3C/
+    Type: GProxyMount (GProxyVolumeMonitorMTP)
+Volume(1): Canon EOS
+  Type: GProxyVolume (GProxyVolumeMonitorGPhoto2)
+  activation_root=gphoto2://Canon_Inc._Canon_EOS_ABC/
+  can_mount=1
+Mount(0): media on nas -> smb://nas/media/
+  Type: GDaemonMount
+";
+
+  const FSTAB: &str = "\
+# comment
+/dev/disk/by-uuid/abc / btrfs subvol=@ 0 0
+moskas@laffey:/home/moskas /media/Laffey fuse.sshfs noauto,x-systemd.automount 0 0
+";
+
+  fn sources() -> Sources {
+    Sources {
+      mountinfo: MOUNTINFO.as_bytes().to_vec(),
+      fstab: FSTAB.to_string(),
+      lsblk: LSBLK.as_bytes().to_vec(),
+      gvfs: Some((
+        PathBuf::from("/run/user/1000/gvfs"),
+        vec![
+          "mtp:host=Google_Pixel_7_1A2B3C".to_string(),
+          "smb-share:server=nas,share=media".to_string(),
+        ],
+      )),
+      gio: GIO.to_string(),
+      home: Some(PathBuf::from("/home/me")),
+    }
+  }
+
+  #[test]
+  fn mountinfo_fields_and_escapes() {
+    let all = parse_mountinfo(MOUNTINFO.as_bytes());
+    assert_eq!(all.len(), 13);
+    let stick = all.last().unwrap();
+    assert_eq!(stick.mount_point, Path::new("/run/media/me/USB STICK"));
+    assert_eq!(
+      (stick.fs_type.as_str(), stick.source.as_str()),
+      ("vfat", "/dev/sdc1")
+    );
+    assert!(stick.read_only);
+    assert_eq!(stick.dev, (8, 33));
+    assert_eq!(all[1].root, Path::new("/@home"));
+    assert!(parse_mountinfo(b"garbage\n\n1 2 3").is_empty());
+  }
+
+  #[test]
+  fn mount_of_takes_the_deepest_and_topmost_mount() {
+    let mounts = build(&sources());
+    let m = mounts.mount_of(Path::new("/media/Shared/films")).unwrap();
+    assert_eq!(m.fs_type, "fuse.sshfs");
+    assert_eq!(
+      mounts
+        .mount_of(Path::new("/home/me/x"))
+        .unwrap()
+        .mount_point,
+      Path::new("/home")
+    );
+    assert_eq!(
+      mounts.mount_of(Path::new("/etc")).unwrap().mount_point,
+      Path::new("/")
+    );
+    // A prefix of a name is not a parent.
+    assert_eq!(
+      mounts
+        .mount_of(Path::new("/media/DataX"))
+        .unwrap()
+        .mount_point,
+      Path::new("/")
+    );
+  }
+
+  #[test]
+  fn kinds_of_filesystems() {
+    assert_eq!(classify("proc", "proc"), None);
+    assert_eq!(classify("fuse.gvfsd-fuse", "gvfsd-fuse"), None);
+    assert_eq!(classify("ext4", "/dev/sda1"), Some(VolumeKind::Disk));
+    assert_eq!(classify("nfs4", "nas:/export"), Some(VolumeKind::Network));
+    assert_eq!(
+      classify("fuse.sshfs", "me@host:/"),
+      Some(VolumeKind::Network)
+    );
+    assert_eq!(classify("sshfs", "me@host:/"), Some(VolumeKind::Network));
+    assert_eq!(classify("fuse.jmtpfs", "jmtpfs"), Some(VolumeKind::Phone));
+    assert_eq!(classify("iso9660", "/dev/sr0"), Some(VolumeKind::Optical));
+    assert_eq!(classify("zfs", "tank/home"), Some(VolumeKind::Disk));
+  }
+
+  #[test]
+  fn lsblk_values_are_unescaped_and_partitions_inherit_removable() {
+    let devices = parse_lsblk(LSBLK.as_bytes());
+    let stick = devices.iter().find(|d| d.name == "sdc1").unwrap();
+    assert!(stick.removable);
+    assert_eq!(
+      stick.mount_points,
+      vec![PathBuf::from("/run/media/me/USB STICK")]
+    );
+    assert_eq!(stick.size, Some(16007561216));
+    let root = devices.iter().find(|d| d.name == "nvme1n1p3").unwrap();
+    assert_eq!(root.mount_points.len(), 4);
+    assert!(!root.removable);
+    assert_eq!(root.parent.as_deref(), Some("nvme1n1"));
+  }
+
+  #[test]
+  fn gvfs_names_give_uris_and_names() {
+    let phone = GvfsMount::parse("mtp:host=Google_Pixel_7_1A2B3C").unwrap();
+    assert_eq!(phone.kind(), VolumeKind::Phone);
+    assert_eq!(phone.uri().as_deref(), Some("mtp://Google_Pixel_7_1A2B3C/"));
+    assert_eq!(phone.display_name(), "Google Pixel 7");
+    let share = GvfsMount::parse("smb-share:server=nas,share=my%20files,user=bob").unwrap();
+    assert_eq!(share.kind(), VolumeKind::Network);
+    assert_eq!(share.uri().as_deref(), Some("smb://bob@nas/my files/"));
+    assert_eq!(share.display_name(), "my files on nas");
+    let dav = GvfsMount::parse("dav:host=cloud,ssl=true,prefix=%2Fremote.php%2Fdav").unwrap();
+    assert_eq!(dav.uri().as_deref(), Some("davs://cloud/remote.php/dav/"));
+    let sftp = GvfsMount::parse("sftp:host=box,port=2222,user=me").unwrap();
+    assert_eq!(sftp.uri().as_deref(), Some("sftp://me@box:2222/"));
+    assert!(GvfsMount::parse("no-colon").is_none());
+  }
+
+  #[test]
+  fn gio_listing_nests_mounts_in_volumes() {
+    let listing = parse_gio_list(GIO);
+    let names: Vec<_> = listing
+      .volumes
+      .iter()
+      .map(|v| (v.name.as_str(), v.mounted))
+      .collect();
+    assert_eq!(
+      names,
+      [
+        ("999 GB Volume", true),
+        ("Pixel 7", true),
+        ("Canon EOS", false)
+      ]
+    );
+    assert_eq!(listing.volumes[2].monitor, "GProxyVolumeMonitorGPhoto2");
+    assert!(
+      listing
+        .mount_names
+        .contains(&("smb://nas/media/".to_string(), "media on nas".to_string()))
+    );
+  }
+
+  #[test]
+  fn volumes_merge_every_source() {
+    let mounts = build(&sources());
+    let summary: Vec<_> = mounts
+      .volumes
+      .iter()
+      .map(|v| (v.name.as_str(), v.kind, v.mounted, v.system))
+      .collect();
+    assert_eq!(
+      summary,
+      [
+        ("nvme1n1p3", VolumeKind::Disk, true, false),
+        ("Gry II", VolumeKind::Disk, true, false),
+        ("Linux Data", VolumeKind::Disk, true, false),
+        ("USB STICK", VolumeKind::Removable, true, false),
+        ("Spare", VolumeKind::Removable, false, false),
+        ("Pixel 7", VolumeKind::Phone, true, false),
+        ("Canon EOS", VolumeKind::Phone, false, false),
+        ("Laffey", VolumeKind::Network, false, false),
+        ("media on nas", VolumeKind::Network, true, false),
+        ("Shared", VolumeKind::Network, true, false),
+        ("boot", VolumeKind::Disk, true, true),
+      ]
+    );
+    let by_name = |n: &str| mounts.volumes.iter().find(|v| v.name == n).unwrap();
+    // On an automount point, the system mounts and unmounts it.
+    assert_eq!(by_name("Shared").backend, Backend::Automount);
+    assert_eq!(by_name("Laffey").fs_type, "fuse.sshfs");
+    assert_eq!(by_name("Laffey").source, "moskas@laffey:/home/moskas");
+    assert_eq!(
+      by_name("USB STICK").backend,
+      Backend::Block {
+        device: PathBuf::from("/dev/sdc1"),
+        drive: Some(PathBuf::from("/dev/sdc")),
+      }
+    );
+    assert_eq!(
+      by_name("Pixel 7").mount_point.as_deref(),
+      Some(Path::new(
+        "/run/user/1000/gvfs/mtp:host=Google_Pixel_7_1A2B3C"
+      ))
+    );
+    assert_eq!(
+      mounts
+        .volume_of(Path::new("/run/media/me/USB STICK/a"))
+        .unwrap()
+        .name,
+      "USB STICK"
+    );
+    assert_eq!(
+      mounts.volume_of(Path::new("/home/me")).unwrap().name,
+      "nvme1n1p3"
+    );
+  }
+
+  #[test]
+  fn plans_pick_the_program_for_the_backend() {
+    let mounts = build(&sources());
+    let by_name = |n: &str| mounts.volumes.iter().find(|v| v.name == n).unwrap();
+    let run = |argv: &[&str]| Step::Run(argv.iter().map(|s| s.to_string()).collect());
+    assert_eq!(
+      plan(by_name("Spare"), MountOp::Mount).unwrap(),
+      [run(&["udisksctl", "mount", "-b", "/dev/sdc2"])]
+    );
+    assert_eq!(
+      plan(by_name("USB STICK"), MountOp::Eject).unwrap(),
+      [
+        run(&["udisksctl", "unmount", "-b", "/dev/sdc1"]),
+        run(&["udisksctl", "power-off", "-b", "/dev/sdc"]),
+      ]
+    );
+    assert_eq!(
+      plan(by_name("Pixel 7"), MountOp::Unmount).unwrap(),
+      [run(&["gio", "mount", "-u", "mtp://Google_Pixel_7_1A2B3C/"])]
+    );
+    assert_eq!(
+      plan(by_name("Canon EOS"), MountOp::Mount).unwrap(),
+      [run(&[
+        "gio",
+        "mount",
+        "gphoto2://Canon_Inc._Canon_EOS_ABC/"
+      ])]
+    );
+    assert_eq!(
+      plan(by_name("Laffey"), MountOp::Mount).unwrap(),
+      [Step::Access(PathBuf::from("/media/Laffey"))]
+    );
+    assert!(
+      plan(by_name("Shared"), MountOp::Unmount)
+        .unwrap_err()
+        .contains("on demand")
+    );
+    assert!(
+      plan(by_name("Gry II"), MountOp::Eject)
+        .unwrap_err()
+        .contains("cannot be ejected")
+    );
+    assert!(
+      plan(by_name("Gry II"), MountOp::Mount)
+        .unwrap_err()
+        .contains("already mounted")
+    );
+    assert!(
+      plan(by_name("Spare"), MountOp::Unmount)
+        .unwrap_err()
+        .contains("not mounted")
+    );
+  }
+
+  #[test]
+  fn trash_refuses_filesystems_without_one() {
+    use std::os::unix::fs::MetadataExt;
+    let shm = Path::new("/dev/shm");
+    let home_tmp = tempfile::tempdir().unwrap();
+    // Only meaningful where /dev/shm is a tmpfs of its own.
+    let Ok(dir) = tempfile::tempdir_in(shm) else {
+      return;
+    };
+    if std::fs::metadata(shm).unwrap().dev() == std::fs::metadata(home_tmp.path()).unwrap().dev() {
+      return;
+    }
+    let file = dir.path().join("f");
+    std::fs::write(&file, "x").unwrap();
+    let root = home_tmp.path().join("Trash");
+    let err = tansu::fs::trash::trash(&file, &root).unwrap_err();
+    assert!(err.contains("has no trash"), "{err}");
+    assert!(file.exists());
+    assert_eq!(
+      std::fs::read_dir(root.join("info")).map_or(0, |d| d.count()),
+      0
+    );
+  }
+
+  #[test]
+  fn refused_chmod_is_not_an_error() {
+    use std::io;
+    use tansu::fs::ops::permissions_best_effort;
+    let eperm = io::Error::from_raw_os_error(libc::EPERM);
+    assert!(permissions_best_effort(Err(eperm)).is_ok());
+    let enospc = io::Error::from_raw_os_error(libc::ENOSPC);
+    assert!(permissions_best_effort(Err(enospc)).is_err());
+  }
+}

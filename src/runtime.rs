@@ -12,6 +12,7 @@ use crate::app::Command;
 use crate::clipboard::{self, Backend};
 use crate::event::Event;
 use crate::fs::bulk::{self, Rename};
+use crate::fs::mounts;
 use crate::fs::ops::OnConflict;
 use crate::fs::{DirCount, Entry, PasteMode, count_entries, dir_mtime, list_dir, ops};
 use crate::graphics::ImageEncoder;
@@ -554,6 +555,28 @@ fn spawn_vcs_worker(tx: Sender<Event>) -> Sender<VcsRequest> {
   req_tx
 }
 
+/// How often the mount watcher looks for plugged-in devices; mounts and unmounts wake it at
+/// once.
+const MOUNT_POLL: Duration = Duration::from_secs(2);
+
+/// Starts the thread that reports changes to what is mounted or could be.
+fn spawn_mount_watcher(tx: Sender<Event>) {
+  let spawned = thread::Builder::new()
+    .name("mount-watch".into())
+    .spawn(move || {
+      let mut watcher = mounts::Watcher::new(MOUNT_POLL);
+      loop {
+        watcher.wait();
+        if tx.send(Event::MountsChanged).is_err() {
+          return;
+        }
+      }
+    });
+  if let Err(e) = spawned {
+    eprintln!("tansu: could not start mount watcher: {e}");
+  }
+}
+
 /// A preview request: the job id, the entry, and the preview column size.
 type PreviewJob = (u64, Entry, Option<(u16, u16)>, Option<PreviewLimits>);
 
@@ -610,6 +633,7 @@ impl Runtime {
     let vcs = spawn_vcs_worker(tx.clone());
     let zoxide_add = spawn_zoxide_add_worker();
     let files = spawn_file_worker(tx.clone());
+    spawn_mount_watcher(tx.clone());
     Runtime {
       tx,
       previews,
@@ -720,6 +744,37 @@ impl Runtime {
         });
         if let Err(e) = spawned {
           return Some(format!("z: could not start zoxide: {e}"));
+        }
+      }
+      Command::ScanMounts { home } => {
+        let tx = self.tx.clone();
+        let spawned = thread::Builder::new().name("mounts".into()).spawn(move || {
+          let _ = tx.send(Event::Mounts(mounts::scan(home.as_deref())));
+        });
+        if let Err(e) = spawned {
+          return Some(format!("mounts: could not start the scan: {e}"));
+        }
+      }
+      // Mounting may wait on a phone being unlocked or a server answering: its own thread.
+      Command::MountOp {
+        op,
+        volume,
+        enter,
+        home,
+      } => {
+        let tx = self.tx.clone();
+        let spawned = thread::Builder::new().name("mount".into()).spawn(move || {
+          let (result, mounts) = mounts::run(&volume, op, home.as_deref());
+          let _ = tx.send(Event::MountDone {
+            op,
+            volume,
+            enter,
+            result,
+            mounts,
+          });
+        });
+        if let Err(e) = spawned {
+          return Some(format!("{}: could not start: {e}", op.name()));
         }
       }
       Command::DetectMime(path) => {
@@ -948,8 +1003,8 @@ fn read_last_line(log: &Path) -> Option<String> {
 }
 
 /// Runs a command to completion on the current thread. `Open`, `Spawn`, `BulkEdit`, `Shell`,
-/// `ShellTask`, `ZoxideAdd` and `Clipboard` are ignored, so tests never touch the user's
-/// programs, editor, zoxide database or clipboard.
+/// `ShellTask`, `ZoxideAdd`, `Clipboard`, `ScanMounts` and `MountOp` are ignored, so tests
+/// never touch the user's programs, editor, zoxide database, clipboard or devices.
 pub fn execute_sync(cmd: Command, registry: &PreviewRegistry, limits: PreviewLimits) -> Vec<Event> {
   let token = CancelToken::never();
   let cmd = match file_job(cmd) {
@@ -987,6 +1042,8 @@ pub fn execute_sync(cmd: Command, registry: &PreviewRegistry, limits: PreviewLim
     | Command::Extract { .. }
     | Command::CancelJob(_)
     | Command::PauseJob(..) => Vec::new(),
+    // Mounting touches the system's devices, so tests hand volumes over as events.
+    Command::ScanMounts { .. } | Command::MountOp { .. } => Vec::new(),
     Command::Open(_)
     | Command::BulkEdit { .. }
     | Command::Spawn { .. }

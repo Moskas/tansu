@@ -13,6 +13,7 @@ use zip::CompressionMethod;
 
 use super::{Compression, Contents, ListError, Member, MemberKind};
 use crate::fs::meta::format_mtime;
+use crate::fs::ops::permissions_best_effort;
 use crate::jobs::Meter;
 
 /// Listing a compressed tar means decompressing it; this much is read at most, so a huge
@@ -386,7 +387,7 @@ pub fn extract_zip(path: &Path, dir: &Path, meter: &mut Meter) -> io::Result<Vec
       continue;
     }
     if let Some(mode) = mode {
-      out.set_permissions(fs::Permissions::from_mode(mode))?;
+      permissions_best_effort(out.set_permissions(fs::Permissions::from_mode(mode)))?;
     }
     if let Some(time) = time {
       // Best effort, like `cp -p`: the contents are what matters.
@@ -408,7 +409,7 @@ pub fn extract_zip(path: &Path, dir: &Path, meter: &mut Meter) -> io::Result<Vec
       let _ = f.set_times(FileTimes::new().set_accessed(time).set_modified(time));
     }
     if let Some(mode) = mode {
-      fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+      permissions_best_effort(fs::set_permissions(&path, fs::Permissions::from_mode(mode)))?;
     }
   }
   Ok(damaged)

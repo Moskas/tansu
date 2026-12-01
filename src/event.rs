@@ -8,6 +8,7 @@ use std::time::Duration;
 use crossterm::event::{self as ct, KeyEvent, MouseEvent, MouseEventKind};
 
 use crate::fs::bulk::Outcome;
+use crate::fs::mounts::{MountOp, Mounts, Volume};
 use crate::fs::ops::Conflict;
 use crate::fs::{DirCount, DirListing, PasteMode};
 use crate::graphics::EncodedImage;
@@ -125,6 +126,19 @@ pub enum Event {
   MimeDetected {
     path: PathBuf,
     mime: Result<String, String>,
+  },
+  /// Something was mounted or unmounted, or a device plugged in or out.
+  MountsChanged,
+  /// The volumes, as a scan found them.
+  Mounts(Mounts),
+  /// Result of mounting, unmounting or ejecting `volume`: where it is mounted now, when it
+  /// is, and the volumes as they are after.
+  MountDone {
+    op: MountOp,
+    volume: Volume,
+    enter: bool,
+    result: Result<Option<PathBuf>, String>,
+    mounts: Mounts,
   },
   /// VCS status for the entries of `dir`, plus the repositories involved.
   Vcs {

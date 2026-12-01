@@ -19,6 +19,7 @@ use crate::config::{Config, UserCommand};
 use crate::console::{self, CompletionSource, ConsoleCommand, EditOutcome, History, LineEditor};
 use crate::event::Event;
 use crate::fs::bulk::{self, Rename};
+use crate::fs::mounts::{Backend, MountOp, Mounts, Volume};
 use crate::fs::ops::{Conflict, OnConflict, Resolution};
 use crate::fs::sort::sort_entries_by;
 use crate::fs::{DirCount, DirListing, Entry, PasteMode, SortKey};
@@ -168,6 +169,19 @@ pub enum Command {
   RemoveLog(PathBuf),
   /// Record a visit to this directory in the zoxide database.
   ZoxideAdd(PathBuf),
+  /// Find the volumes that are or could be mounted; answered by `Event::Mounts`. `home` tells
+  /// the user's volumes from the system's.
+  ScanMounts {
+    home: Option<PathBuf>,
+  },
+  /// Mount, unmount or eject `volume` in the background; answered by `Event::MountDone`.
+  /// With `enter`, the volume is entered once mounted.
+  MountOp {
+    op: MountOp,
+    volume: Volume,
+    enter: bool,
+    home: Option<PathBuf>,
+  },
   /// Look up the best zoxide match for `keywords`, other than `exclude`.
   Zoxide {
     keywords: Vec<String>,
@@ -497,6 +511,11 @@ pub struct App {
   command_depth: usize,
   /// Command lines from `--cmd`, run once the current directory is first listed.
   startup_commands: Vec<String>,
+  /// The volumes that are or could be mounted, as last scanned.
+  pub mounts: Mounts,
+  /// A volume scan is running; `mounts_stale`: something changed since it started.
+  mounts_scanning: bool,
+  mounts_stale: bool,
 }
 
 impl App {
@@ -563,6 +582,9 @@ impl App {
       commands: Vec::new(),
       command_depth: 0,
       startup_commands: Vec::new(),
+      mounts: Mounts::default(),
+      mounts_scanning: false,
+      mounts_stale: false,
     };
     app.enter_dir(start, select);
     app
@@ -889,6 +911,15 @@ impl App {
         Err(e) => self.set_error(e),
       },
       Event::MimeDetected { path, mime } => self.on_mime_detected(path, mime),
+      Event::MountsChanged => self.scan_mounts(),
+      Event::Mounts(mounts) => self.on_mounts(mounts),
+      Event::MountDone {
+        op,
+        volume,
+        enter,
+        result,
+        mounts,
+      } => self.on_mount_done(op, &volume, enter, result, mounts),
       Event::Vcs { dir, info, repos } => {
         self.vcs_dirs.insert(dir, info);
         for repo in repos {
@@ -1176,6 +1207,7 @@ impl App {
       Some(Ok(ConsoleCommand::Search(pattern))) => self.start_search(pattern),
       Some(Ok(ConsoleCommand::Create { name, dir })) => self.create(&name, dir),
       Some(Ok(ConsoleCommand::TaskLog(n))) => self.task_log(n),
+      Some(Ok(ConsoleCommand::Mount { op, target })) => self.mount_command(op, &target),
       Some(Ok(ConsoleCommand::Echo(text))) if text.is_empty() => self.message = None,
       Some(Ok(ConsoleCommand::Echo(text))) => {
         self.set_info(crate::fs::entry::sanitize(&text));
@@ -1481,6 +1513,203 @@ impl App {
         self.set_error(format!("{command}: {}: no such directory", path.display()));
       }
       Err(e) => self.set_error(format!("{command}: {}: {e}", path.display())),
+    }
+  }
+
+  // ---- volumes ----
+
+  /// Asks for the volumes to be scanned. While a scan runs, another one follows it instead,
+  /// so a burst of changes costs at most two.
+  pub fn scan_mounts(&mut self) {
+    if self.mounts_scanning {
+      self.mounts_stale = true;
+      return;
+    }
+    self.mounts_scanning = true;
+    self.commands.push(Command::ScanMounts {
+      home: self.home.clone(),
+    });
+  }
+
+  pub fn on_mounts(&mut self, mounts: Mounts) {
+    // Volumes unmounted by other programs or pulled out: tabs inside them move out. Not
+    // automount points, which the system unmounts when idle, even while they are browsed.
+    let gone: Vec<PathBuf> = self
+      .mounts
+      .volumes
+      .iter()
+      .filter(|v| v.mounted && v.backend != Backend::Automount)
+      .filter_map(|v| v.mount_point.clone())
+      .filter(|mp| {
+        !mounts
+          .volumes
+          .iter()
+          .any(|v| v.mounted && v.mount_point.as_ref() == Some(mp))
+      })
+      .collect();
+    self.mounts = mounts;
+    for mount_point in gone {
+      self.leave_mount(&mount_point);
+    }
+    self.mounts_scanning = false;
+    if std::mem::take(&mut self.mounts_stale) {
+      self.scan_mounts();
+    }
+  }
+
+  /// `:mount`, `:unmount` and `:eject`. `target` is a device, a mount point, a volume's name
+  /// or a URI; empty means the volume of the current directory (not for `:mount`).
+  fn mount_command(&mut self, op: MountOp, target: &str) {
+    let command = op.name();
+    if target.contains("://") {
+      let known = self
+        .mounts
+        .volumes
+        .iter()
+        .find(|v| matches!(&v.backend, Backend::Gvfs { uri: Some(u) } if crate::fs::mounts::same_uri(u, target)))
+        .cloned();
+      match (known, op) {
+        (Some(volume), _) => self.start_mount(op, volume),
+        // gio asks for passwords on the terminal, so it gets it.
+        (None, MountOp::Mount) => self.commands.push(Command::Spawn {
+          argv: vec!["gio".to_string(), "mount".to_string()],
+          path: PathBuf::from(target),
+          foreground: true,
+        }),
+        (None, _) => {
+          let mut volume = crate::fs::mounts::uri_volume(target);
+          volume.mounted = true;
+          self.start_mount(op, volume);
+        }
+      }
+      return;
+    }
+    let volume = if target.is_empty() {
+      if op == MountOp::Mount {
+        self.set_error("mount: name a device, mount point, volume or URI");
+        return;
+      }
+      self
+        .mounts
+        .volume_of(&self.cwd)
+        .filter(|v| !v.system && v.mount_point.as_deref() != Some(Path::new("/")))
+        .cloned()
+    } else {
+      self.find_volume(target)
+    };
+    match volume {
+      Some(volume) => self.start_mount(op, volume),
+      None if target.is_empty() => {
+        self.set_error(format!(
+          "{command}: the current directory is on no volume to {command}"
+        ));
+      }
+      None => self.set_error(format!(
+        "{command}: no volume `{}`",
+        crate::fs::entry::sanitize(target)
+      )),
+    }
+  }
+
+  /// The volume `target` names: by device, by mount point (resolved like `:cd`), or by name
+  /// ignoring case.
+  fn find_volume(&self, target: &str) -> Option<Volume> {
+    let path = crate::fs::path::resolve(target, &self.cwd, self.home.as_deref());
+    let volumes = &self.mounts.volumes;
+    volumes
+      .iter()
+      .find(|v| matches!(&v.backend, Backend::Block { device, .. } if *device == path))
+      .or_else(|| {
+        volumes
+          .iter()
+          .find(|v| v.mount_point.as_ref() == Some(&path))
+      })
+      .or_else(|| {
+        volumes
+          .iter()
+          .find(|v| v.name.to_lowercase() == target.to_lowercase())
+      })
+      .cloned()
+  }
+
+  /// Mounts, unmounts or ejects `volume` in the background. Mounting one that is mounted
+  /// already enters it.
+  fn start_mount(&mut self, op: MountOp, volume: Volume) {
+    if op == MountOp::Mount
+      && volume.mounted
+      && let Some(at) = volume.mount_point
+    {
+      self.go_to(at, op.name());
+      return;
+    }
+    if let Err(e) = crate::fs::mounts::plan(&volume, op) {
+      self.set_error(e);
+      return;
+    }
+    self.set_info(format!(
+      "{} {}…",
+      op.verb(),
+      crate::fs::entry::sanitize(&volume.name)
+    ));
+    self.commands.push(Command::MountOp {
+      op,
+      volume,
+      enter: op == MountOp::Mount,
+      home: self.home.clone(),
+    });
+  }
+
+  pub fn on_mount_done(
+    &mut self,
+    op: MountOp,
+    volume: &Volume,
+    enter: bool,
+    result: Result<Option<PathBuf>, String>,
+    mounts: Mounts,
+  ) {
+    self.mounts = mounts;
+    let name = crate::fs::entry::sanitize(&volume.name);
+    let at = match result {
+      Err(e) => {
+        self.set_error(e);
+        return;
+      }
+      Ok(at) => at,
+    };
+    if op == MountOp::Mount {
+      match at {
+        Some(at) => {
+          self.set_info(format!("Mounted {name} at {}", at.display()));
+          if enter {
+            self.go_to(at, op.name());
+          }
+        }
+        None => self.set_info(format!("Mounted {name}")),
+      }
+      return;
+    }
+    self.set_info(format!("{} {name}", op.past()));
+    if let Some(mount_point) = &volume.mount_point {
+      self.leave_mount(mount_point);
+    }
+  }
+
+  /// Moves the tabs inside `mount_point`, which is gone, to the directory holding it.
+  fn leave_mount(&mut self, mount_point: &Path) {
+    let parent = mount_point
+      .parent()
+      .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+    for tab in self.tabs.values_mut() {
+      if tab.cwd.starts_with(mount_point) {
+        tab.cwd = parent.clone();
+        tab.selected = Some(mount_point.to_path_buf());
+      }
+    }
+    if self.cwd.starts_with(mount_point) {
+      let name = mount_point
+        .file_name()
+        .map(|n| crate::fs::entry::sanitize(&n.to_string_lossy()));
+      self.enter_dir(parent, name);
     }
   }
 

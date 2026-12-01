@@ -32,6 +32,9 @@ for the session only. Lines run from key bindings and scripts are not recorded.
 | `tab_open <n>`                     | Go to tab `n` (1 to 9), opening it                   |
 | `tasklog [n]`                      | Show the log of a finished `shell -b` task in `less` |
 | `echo <text>`                      | Show the text in the status line                     |
+| `mount <volume>`                   | Mount a volume and enter it                          |
+| `unmount [volume]`, `umount`       | Unmount a volume, by default the current one         |
+| `eject [volume]`                   | Unmount and power off a drive, or release a phone    |
 | `q`                                | Close this tab, or quit when it is the only one      |
 | `qa`, `quitall`                    | Quit                                                 |
 
@@ -48,6 +51,14 @@ as `rename <selected name>`.
 
 `bulk_rename` renames the marked entries (or the selected one) by editing their names in
 `$VISUAL` or `$EDITOR`; see [Bulk rename](file-operations.md#bulk-rename).
+
+`mount`, `unmount` and `eject` name a volume by its device (`/dev/sdb1`), its mount point,
+its name (the label, ignoring case) or a URI (`smb://nas/media`, `sftp://host/`,
+`mtp://...`). Block devices go through `udisksctl`, phones and network shares through
+`gio mount` (gvfs). They run in the background; mounting a URI that is not mounted yet runs
+`gio mount` on the terminal instead, so it can ask for a password. Tabs inside a volume that
+is unmounted move to the directory holding it. Automount points (systemd, autofs) are
+mounted by entering them and unmounted by the system.
 
 `search` matches the names of the visible entries in the current directory. `/` opens the
 command line as `search `, like `/` in vim and ranger, and `n` / `N` step through the matches,

@@ -13,8 +13,8 @@ cargo test
 Data flows one way: input event -> `Action` (via the keymap) -> `App` state update ->
 render. Rendering only reads state. The app never performs I/O itself; it queues
 `Command`s (list a directory, build a preview, count subdirectory items, check directories
-for outside changes, query git, open a file, paste, write the clipboard) that the runtime
-executes in the background and answers with events.
+for outside changes, scan and mount volumes, query git, open a file, paste, write the
+clipboard) that the runtime executes in the background and answers with events.
 
 | Module        | Purpose                                                            |
 |---------------|--------------------------------------------------------------------|
@@ -34,7 +34,7 @@ executes in the background and answers with events.
 | `console.rs`  | Command-line editor and command parser                             |
 | `search.rs`   | Search patterns: wildcards, fuzzy matching and ranking             |
 | `clipboard.rs`| System clipboard through wl-copy, xclip, xsel or OSC 52            |
-| `fs/`         | Entries, listing, sort, metadata, file ops, trash (no UI types)    |
+| `fs/`         | Entries, listing, sort, metadata, file ops, trash, mounts (no UI)  |
 | `archive/`    | Archive formats, listing and extraction, built in or via programs  |
 | `preview/`    | `Previewer` trait, registry, previewers, ANSI, thumbnail cache     |
 | `graphics.rs` | Encodes images for the terminal graphics protocol                  |
@@ -46,6 +46,13 @@ on latest-wins workers, so moving the cursor cancels stale work. Git status runs
 ordered worker with a short per-repository cache, so the three columns of one repository
 cost a single `git status`. Text previews read at most `max_bytes`, directory previews at
 most `max_entries`.
+
+Volumes: `fs::mounts` builds the list of volumes (`App::mounts`) from
+`/proc/self/mountinfo`, `lsblk`, the gvfs FUSE directory and `gio mount -li`, without ever
+stating a mount point, so a dead network share or an idle automount point is never touched.
+A watcher thread wakes on mount table changes (`poll` on mountinfo) and polls block, USB and
+gvfs device names every two seconds; the app then rescans. Mounting, unmounting and ejecting
+run `udisksctl`, `gio mount`, `fusermount3` or `umount` on their own threads.
 
 ### Extension points
 

@@ -343,7 +343,7 @@ fn copy_tree(src: &Path, target: &Path, meter: &mut Meter) -> io::Result<()> {
       copy_tree(&child.path(), &to, meter)?;
     }
     // Applied last so a read-only directory can still be filled.
-    fs::set_permissions(target, meta.permissions())?;
+    permissions_best_effort(fs::set_permissions(target, meta.permissions()))?;
   } else {
     return Err(io::Error::other(format!(
       "{}: cannot copy a special file",
@@ -377,7 +377,7 @@ fn copy_file(src: &Path, target: &Path, meta: &Metadata, meter: &mut Meter) -> i
       }
       meter.add_bytes(n)?;
     }
-    to.set_permissions(meta.permissions())?;
+    permissions_best_effort(to.set_permissions(meta.permissions()))?;
     fs::rename(&partial, target)
   };
   let copied = copy();
@@ -467,4 +467,21 @@ pub fn create(path: &Path, dir: bool) -> Result<(), String> {
     fs::create_dir_all(parent).map_err(err)?;
   }
   fs::File::create_new(path).map(drop).map_err(err)
+}
+
+/// Treats a refused `chmod` as done. FAT and exFAT sticks have no Unix permissions and
+/// refuse to change them unless mounted with `quiet`, and phones (MTP) and some network
+/// shares do not support them: a copy there is still a good copy, as with `cp -r`.
+pub fn permissions_best_effort(result: io::Result<()>) -> io::Result<()> {
+  match result {
+    Err(e)
+      if matches!(
+        e.raw_os_error(),
+        Some(libc::EPERM | libc::ENOTSUP | libc::ENOSYS)
+      ) =>
+    {
+      Ok(())
+    }
+    r => r,
+  }
 }

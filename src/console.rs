@@ -4,6 +4,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::action::Action;
 use crate::fs::SortKey;
+use crate::fs::mounts::MountOp;
 use crate::keymap::Key;
 
 /// What a key press did to the command line.
@@ -194,6 +195,9 @@ pub enum ConsoleCommand {
   TaskLog(usize),
   /// Show this text in the status line, like ranger's `echo`; empty clears it.
   Echo(String),
+  /// Mount, unmount or eject a volume named by its device, mount point, name or URI (taken
+  /// verbatim); empty means the volume of the current directory.
+  Mount { op: MountOp, target: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -253,6 +257,11 @@ pub const TASKLOG: &str = "tasklog";
 
 /// Name of the command that shows a message in the status line.
 pub const ECHO: &str = "echo";
+
+/// Names of the commands that mount, unmount and eject volumes. `umount` is an alias.
+pub const MOUNT: &str = "mount";
+pub const UNMOUNT: &str = "unmount";
+pub const EJECT: &str = "eject";
 
 /// Flag of `open_with` that detaches the program instead of suspending tansu for it.
 pub const DETACH_FLAG: &str = "-d";
@@ -317,6 +326,17 @@ pub fn parse(line: &str) -> Option<Result<ConsoleCommand, ConsoleError>> {
       flags: flags.to_string(),
       command: command.to_string(),
     }));
+  }
+  let op = match name {
+    MOUNT => Some(MountOp::Mount),
+    UNMOUNT | "umount" => Some(MountOp::Unmount),
+    EJECT => Some(MountOp::Eject),
+    _ => None,
+  };
+  if let Some(op) = op {
+    // Mount points and names may contain spaces, so the rest of the line is the target.
+    let target = rest_after_command(line).trim().to_string();
+    return Some(Ok(ConsoleCommand::Mount { op, target }));
   }
   match name {
     // Paths may contain spaces, so the rest of the line is the path.
@@ -406,7 +426,8 @@ fn command_names(user_commands: &[&str]) -> Vec<String> {
     .map(str::to_string)
     .collect();
   let with_argument = [
-    CD, ECHO, MKDIR, OPEN_WITH, RENAME, SEARCH, SHELL, SORT, TAB_OPEN, TOUCH, TASKLOG, Z,
+    CD, ECHO, EJECT, MKDIR, MOUNT, OPEN_WITH, RENAME, SEARCH, SHELL, SORT, TAB_OPEN, TOUCH,
+    TASKLOG, UNMOUNT, Z,
   ];
   names.extend(with_argument.map(|n| format!("{n} ")));
   names.extend(user_commands.iter().map(|n| n.to_string()));

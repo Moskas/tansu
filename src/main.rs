@@ -98,6 +98,7 @@ fn main() -> Result<()> {
     app.config.opener.clone(),
   );
 
+  app.scan_mounts();
   let size = guard.terminal.size()?;
   app.set_size(size.width, size.height);
 

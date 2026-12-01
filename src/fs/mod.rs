@@ -5,6 +5,7 @@ pub mod bulk;
 pub mod entry;
 pub mod listing;
 pub mod meta;
+pub mod mounts;
 pub mod ops;
 pub mod path;
 pub mod sort;

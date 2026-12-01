@@ -3565,3 +3565,146 @@ fn bulk_rename_reports_bad_edits_and_unchanged_names() {
   assert!(app.confirm.is_none());
   assert_eq!(app.message.as_ref().unwrap().text, "no names changed");
 }
+
+/// A removable volume "mounted" at `work/alpha`, for the mount commands.
+fn stick_at(mount_point: &Path) -> tansu::fs::mounts::Volume {
+  use tansu::fs::mounts::{Backend, Volume, VolumeKind};
+  Volume {
+    kind: VolumeKind::Removable,
+    name: "STICK".to_string(),
+    mount_point: Some(mount_point.to_path_buf()),
+    mounted: true,
+    source: "/dev/sdx1".to_string(),
+    fs_type: "vfat".to_string(),
+    size: Some(1 << 30),
+    read_only: false,
+    system: false,
+    backend: Backend::Block {
+      device: PathBuf::from("/dev/sdx1"),
+      drive: Some(PathBuf::from("/dev/sdx")),
+    },
+  }
+}
+
+#[test]
+fn unmount_takes_the_volume_of_the_current_directory_and_leaves_it() {
+  use tansu::fs::mounts::{MountOp, Mounts};
+  let (_tmp, work) = fixture();
+  let mount_point = work.join("alpha");
+  let mut app = new_app(&mount_point);
+  let stick = stick_at(&mount_point);
+  app.on_mounts(Mounts {
+    all: Vec::new(),
+    volumes: vec![stick.clone()],
+  });
+  press(&mut app, ":unmount");
+  press_keys_without_pump(&mut app, "<Enter>");
+  assert_eq!(
+    app.take_commands(),
+    vec![Command::MountOp {
+      op: MountOp::Unmount,
+      volume: stick.clone(),
+      enter: false,
+      home: None,
+    }]
+  );
+  assert_eq!(app.message.as_ref().unwrap().text, "Unmounting STICK…");
+
+  let mut unmounted = stick.clone();
+  unmounted.mounted = false;
+  let after = Mounts {
+    all: Vec::new(),
+    volumes: vec![unmounted],
+  };
+  app.on_mount_done(MountOp::Unmount, &stick, false, Ok(None), after);
+  pump(&mut app);
+  assert_eq!(app.cwd, work);
+  assert_eq!(selected(&app), "alpha");
+  assert_eq!(app.message.as_ref().unwrap().text, "Unmounted STICK");
+  assert!(!app.mounts.volumes[0].mounted);
+}
+
+#[test]
+fn mount_commands_find_volumes_by_name_and_report_what_cannot_be_done() {
+  use tansu::fs::mounts::{MountOp, Mounts};
+  let (_tmp, work) = fixture();
+  let mut app = new_app(&work);
+  let mut stick = stick_at(&work.join("alpha"));
+  stick.mounted = false;
+  stick.mount_point = None;
+  app.on_mounts(Mounts {
+    all: Vec::new(),
+    volumes: vec![stick.clone()],
+  });
+  press(&mut app, ":mount stick");
+  press_keys_without_pump(&mut app, "<Enter>");
+  assert_eq!(
+    app.take_commands(),
+    vec![Command::MountOp {
+      op: MountOp::Mount,
+      volume: stick.clone(),
+      enter: true,
+      home: None,
+    }]
+  );
+
+  press(&mut app, ":unmount /dev/sdx1");
+  press_keys_without_pump(&mut app, "<Enter>");
+  assert!(app.take_commands().is_empty());
+  assert_eq!(
+    app.message.as_ref().unwrap().text,
+    "unmount: STICK is not mounted"
+  );
+
+  press(&mut app, ":eject nothing");
+  press_keys_without_pump(&mut app, "<Enter>");
+  assert_eq!(
+    app.message.as_ref().unwrap().text,
+    "eject: no volume `nothing`"
+  );
+
+  // The current directory is on no volume tansu knows of.
+  press(&mut app, ":unmount");
+  press_keys_without_pump(&mut app, "<Enter>");
+  assert_eq!(
+    app.message.as_ref().unwrap().text,
+    "unmount: the current directory is on no volume to unmount"
+  );
+
+  // A URI that is not mounted gets gio on the terminal, which may ask for a password.
+  press(&mut app, ":mount smb://nas/media");
+  press_keys_without_pump(&mut app, "<Enter>");
+  assert_eq!(
+    app.take_commands(),
+    vec![Command::Spawn {
+      argv: vec!["gio".into(), "mount".into()],
+      path: PathBuf::from("smb://nas/media"),
+      foreground: true,
+    }]
+  );
+}
+
+#[test]
+fn tabs_leave_a_volume_pulled_out_but_not_an_idle_automount() {
+  use tansu::fs::mounts::{Backend, Mounts};
+  let (_tmp, work) = fixture();
+  let mut app = new_app(&work.join("alpha"));
+  let mut automount = stick_at(&work.join("alpha"));
+  automount.backend = Backend::Automount;
+  app.on_mounts(Mounts {
+    all: Vec::new(),
+    volumes: vec![automount],
+  });
+  app.on_mounts(Mounts::default());
+  pump(&mut app);
+  assert_eq!(app.cwd, work.join("alpha"));
+
+  app.on_mounts(Mounts {
+    all: Vec::new(),
+    volumes: vec![stick_at(&work.join("alpha"))],
+  });
+  app.on_mounts(Mounts::default());
+  pump(&mut app);
+  assert_eq!(app.cwd, work);
+  assert_eq!(selected(&app), "alpha");
+}
