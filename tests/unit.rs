@@ -2381,12 +2381,22 @@ moskas@laffey:/home/moskas /media/Laffey fuse.sshfs noauto,x-systemd.automount 0
     assert_eq!(phone.display_name(), "Google Pixel 7");
     let share = GvfsMount::parse("smb-share:server=nas,share=my%20files,user=bob").unwrap();
     assert_eq!(share.kind(), VolumeKind::Network);
-    assert_eq!(share.uri().as_deref(), Some("smb://bob@nas/my files/"));
+    assert_eq!(share.uri().as_deref(), Some("smb://bob@nas/my%20files/"));
     assert_eq!(share.display_name(), "my files on nas");
     let dav = GvfsMount::parse("dav:host=cloud,ssl=true,prefix=%2Fremote.php%2Fdav").unwrap();
     assert_eq!(dav.uri().as_deref(), Some("davs://cloud/remote.php/dav/"));
     let sftp = GvfsMount::parse("sftp:host=box,port=2222,user=me").unwrap();
     assert_eq!(sftp.uri().as_deref(), Some("sftp://me@box:2222/"));
+    // A Boox e-reader: the `:` in its serial stays escaped, as gio has it.
+    let reader = GvfsMount::parse("mtp:host=ONYX_SCUBAPIIOT-IDP__SN%3A678D90BE_6CFCC3CA").unwrap();
+    assert_eq!(
+      reader.uri().as_deref(),
+      Some("mtp://ONYX_SCUBAPIIOT-IDP__SN%3A678D90BE_6CFCC3CA/")
+    );
+    assert_eq!(
+      reader.get("host"),
+      Some("ONYX_SCUBAPIIOT-IDP__SN:678D90BE_6CFCC3CA")
+    );
     assert!(GvfsMount::parse("no-colon").is_none());
   }
 
@@ -2425,7 +2435,7 @@ moskas@laffey:/home/moskas /media/Laffey fuse.sshfs noauto,x-systemd.automount 0
     assert_eq!(
       summary,
       [
-        ("nvme1n1p3", VolumeKind::Disk, true, false),
+        ("System", VolumeKind::Disk, true, false),
         ("Gry II", VolumeKind::Disk, true, false),
         ("Linux Data", VolumeKind::Disk, true, false),
         ("USB STICK", VolumeKind::Removable, true, false),
@@ -2465,7 +2475,7 @@ moskas@laffey:/home/moskas /media/Laffey fuse.sshfs noauto,x-systemd.automount 0
     );
     assert_eq!(
       mounts.volume_of(Path::new("/home/me")).unwrap().name,
-      "nvme1n1p3"
+      "System"
     );
   }
 
@@ -2487,7 +2497,13 @@ moskas@laffey:/home/moskas /media/Laffey fuse.sshfs noauto,x-systemd.automount 0
     );
     assert_eq!(
       plan(by_name("Pixel 7"), MountOp::Unmount).unwrap(),
-      [run(&["gio", "mount", "-u", "mtp://Google_Pixel_7_1A2B3C/"])]
+      // By its FUSE path, which gio maps to the mount.
+      [run(&[
+        "gio",
+        "mount",
+        "-u",
+        "/run/user/1000/gvfs/mtp:host=Google_Pixel_7_1A2B3C"
+      ])]
     );
     assert_eq!(
       plan(by_name("Canon EOS"), MountOp::Mount).unwrap(),

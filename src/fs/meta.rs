@@ -145,6 +145,12 @@ unsafe extern "C" {
 
 /// Free bytes available to unprivileged users on the filesystem containing `path`.
 pub fn free_space(path: &Path) -> Option<u64> {
+  space(path).map(|(free, _)| free)
+}
+
+/// Free bytes available to unprivileged users and the total size of the filesystem
+/// containing `path`.
+pub fn space(path: &Path) -> Option<(u64, u64)> {
   let c = CString::new(path.as_os_str().as_bytes()).ok()?;
   // SAFETY: `st` is plain data and `c` is a valid NUL-terminated string.
   let st = unsafe {
@@ -155,7 +161,10 @@ pub fn free_space(path: &Path) -> Option<u64> {
     st
   };
   #[allow(clippy::unnecessary_cast)]
-  Some(st.f_bavail as u64 * st.f_frsize as u64)
+  Some((
+    st.f_bavail as u64 * st.f_frsize as u64,
+    st.f_blocks as u64 * st.f_frsize as u64,
+  ))
 }
 
 pub fn user_name(uid: u32) -> Option<String> {

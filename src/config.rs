@@ -63,6 +63,10 @@ pub struct Config {
   /// List the visible directories again when other programs add, remove or rename entries
   /// in them. They are checked once a second, by the directory's modification time.
   pub auto_refresh: bool,
+  /// Preview the contents of files on MTP devices (phones, tablets, cameras, players). Off,
+  /// they show their details:
+  /// reading a file there downloads it over USB, one request at a time.
+  pub mtp_previews: bool,
   /// How files are opened by type, like ranger's rifle: the first matching rule wins, and
   /// `opener` handles files no rule matches.
   pub open: Vec<OpenRule>,
@@ -186,6 +190,7 @@ impl Default for Config {
       commands: BTreeMap::new(),
       update_title: false,
       auto_refresh: true,
+      mtp_previews: false,
       open: Vec::new(),
     }
   }
@@ -379,6 +384,12 @@ pub struct Theme {
   pub vcs_info: ThemeColor,
   pub vcs_date: ThemeColor,
   pub vcs_commit: ThemeColor,
+  /// Icons of the device list by kind of volume, and its eject marker.
+  pub device_disk: ThemeColor,
+  pub device_removable: ThemeColor,
+  pub device_phone: ThemeColor,
+  pub device_network: ThemeColor,
+  pub device_eject: ThemeColor,
 }
 
 impl Default for Theme {
@@ -428,6 +439,11 @@ impl Default for Theme {
       vcs_info: BLUE,
       vcs_date: CYAN,
       vcs_commit: YELLOW,
+      device_disk: BLUE,
+      device_removable: DARK_YELLOW,
+      device_phone: GREEN,
+      device_network: MAGENTA,
+      device_eject: BLUE,
     }
   }
 }

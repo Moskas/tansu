@@ -37,6 +37,9 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App) {
     return;
   }
   let binary = app.config.binary_size_prefix;
+  if app.devices.is_some() {
+    return render_device(buf, area, app);
+  }
 
   let len = app.visible_len();
   let pos = if len == 0 { 0 } else { app.cursor().index + 1 };
@@ -165,6 +168,57 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App) {
 const COMMIT_SUMMARY_LEN: usize = 50;
 /// Cells the task indicator leaves for the selection's details at least.
 const MIN_LEFT: u16 = 20;
+
+/// The status line of the device list. Left: the volume's filesystem, kind and source (or a
+/// message). Right: its free space of its size and its position in the list.
+fn render_device(buf: &mut Buffer, area: Rect, app: &App) {
+  let theme = &app.config.theme;
+  let base = Style::new().fg(theme.status_fg.0);
+  let binary = app.config.binary_size_prefix;
+  let len = app.device_volumes().len();
+  let pos = app.devices.map_or(0, |d| d.index + 1).min(len);
+  let volume = app.selected_device();
+  let space = volume
+    .filter(|v| v.mounted)
+    .and_then(|v| app.volume_space(v.mount_point.as_deref()?));
+  let right = match (space, volume.and_then(|v| v.size)) {
+    (Some((free, total)), _) => format!(
+      "{} free of {}  {pos}/{len}",
+      human_size_compact(free, binary),
+      human_size_compact(total, binary)
+    ),
+    (None, Some(size)) => format!("{}  {pos}/{len}", human_size_compact(size, binary)),
+    (None, None) => format!("{pos}/{len}"),
+  };
+  let right_w = display_width(&right) as u16;
+  let right_x = area.right().saturating_sub(right_w).max(area.x);
+  buf.set_stringn(right_x, area.y, &right, area.width as usize, base);
+
+  let left = Rect::new(area.x, area.y, right_x.saturating_sub(area.x + 1), 1);
+  if app.keymap.is_pending() {
+    let prefix = format!("{}-", app.keymap.pending_notation());
+    Line::styled(prefix, Style::new().fg(theme.help_key.0)).render(left, buf);
+    return;
+  }
+  if let Some(msg) = &app.message {
+    let color = match msg.level {
+      MessageLevel::Error => theme.error.0,
+      MessageLevel::Info => theme.status_fg.0,
+    };
+    Line::styled(msg.text.as_str(), Style::new().fg(color)).render(left, buf);
+    return;
+  }
+  let Some(volume) = volume else {
+    return;
+  };
+  let mut parts = vec![
+    crate::ui::devices::tag(volume),
+    volume.kind.name().to_string(),
+  ];
+  parts.retain(|p| !p.is_empty());
+  parts.push(crate::fs::entry::sanitize(&volume.source));
+  Line::styled(parts.join(" · "), base).render(left, buf);
+}
 /// Width of the indicator's progress bar.
 const TASK_BAR: usize = 10;
 

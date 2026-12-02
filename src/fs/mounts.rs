@@ -115,7 +115,8 @@ impl Volume {
   pub fn can_eject(&self) -> bool {
     match &self.backend {
       Backend::Block { .. } => matches!(self.kind, VolumeKind::Removable | VolumeKind::Optical),
-      Backend::Gvfs { .. } => self.kind == VolumeKind::Phone,
+      // A phone that is not mounted has nothing to release.
+      Backend::Gvfs { .. } => self.kind == VolumeKind::Phone && self.mounted,
       _ => false,
     }
   }
@@ -519,6 +520,8 @@ pub struct GvfsMount {
   pub scheme: String,
   /// Its keys and values, unescaped.
   pub keys: Vec<(String, String)>,
+  /// The values as escaped in the name, which is how they appear in the URI too.
+  raw: Vec<(String, String)>,
 }
 
 impl GvfsMount {
@@ -527,23 +530,37 @@ impl GvfsMount {
     if scheme.is_empty() {
       return None;
     }
-    let keys = rest
+    let raw: Vec<(String, String)> = rest
       .split(',')
       .filter(|kv| !kv.is_empty())
       .map(|kv| {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-        (percent_decode(k), percent_decode(v))
+        (percent_decode(k), v.to_string())
       })
+      .collect();
+    let keys = raw
+      .iter()
+      .map(|(k, v)| (k.clone(), percent_decode(v)))
       .collect();
     Some(GvfsMount {
       scheme: scheme.to_string(),
       keys,
+      raw,
     })
   }
 
   pub fn get(&self, key: &str) -> Option<&str> {
     self
       .keys
+      .iter()
+      .find(|(k, _)| k == key)
+      .map(|(_, v)| v.as_str())
+  }
+
+  /// A value as escaped in the name.
+  fn get_raw(&self, key: &str) -> Option<&str> {
+    self
+      .raw
       .iter()
       .find(|(k, _)| k == key)
       .map(|(_, v)| v.as_str())
@@ -557,18 +574,24 @@ impl GvfsMount {
   }
 
   /// The URI `gio` knows the mount by, when the scheme is one this knows how to rebuild.
+  /// Values stay escaped as in the name, as gvfs escapes them the same way in URIs: a
+  /// decoded `:` in a host (`SN%3A678D`) would read as a port.
   pub fn uri(&self) -> Option<String> {
-    let host = self.get("host").or_else(|| self.get("server"))?;
-    let user = self.get("user").map_or(String::new(), |u| format!("{u}@"));
-    let port = self.get("port").map_or(String::new(), |p| format!(":{p}"));
+    let host = self.get_raw("host").or_else(|| self.get_raw("server"))?;
+    let user = self
+      .get_raw("user")
+      .map_or(String::new(), |u| format!("{u}@"));
+    let port = self
+      .get_raw("port")
+      .map_or(String::new(), |p| format!(":{p}"));
     let authority = format!("{user}{host}{port}");
     Some(match self.scheme.as_str() {
       "mtp" | "gphoto2" | "afc" => format!("{}://{host}/", self.scheme),
       "smb-share" => {
         let domain = self
-          .get("domain")
+          .get_raw("domain")
           .map_or(String::new(), |d| format!("{d};"));
-        format!("smb://{domain}{authority}/{}/", self.get("share")?)
+        format!("smb://{domain}{authority}/{}/", self.get_raw("share")?)
       }
       "sftp" | "ftp" | "ftps" | "nfs" => format!("{}://{authority}/", self.scheme),
       "dav" => {
@@ -922,19 +945,23 @@ fn block_name(b: &BlockDevice, mount_point: Option<&Path>) -> String {
   non_empty(&b.label)
     .or_else(|| {
       mount_point
-        .filter(|p| *p != Path::new("/"))
         .and_then(Path::file_name)
         .map(|n| n.to_string_lossy().into_owned())
     })
+    .or_else(|| (mount_point == Some(Path::new("/"))).then(|| ROOT_NAME.to_string()))
     .or_else(|| non_empty(&b.part_label))
     .unwrap_or_else(|| b.name.clone())
 }
 
-/// The mount point's name, `/` for the root.
+/// What an unlabelled root filesystem is called.
+pub const ROOT_NAME: &str = "System";
+
+/// The mount point's name, [`ROOT_NAME`] for the root.
 fn mount_name(m: &Mount) -> String {
-  m.mount_point
-    .file_name()
-    .map_or_else(|| "/".to_string(), |n| n.to_string_lossy().into_owned())
+  m.mount_point.file_name().map_or_else(
+    || ROOT_NAME.to_string(),
+    |n| n.to_string_lossy().into_owned(),
+  )
 }
 
 // ---- scanning ----
@@ -1076,9 +1103,12 @@ pub fn plan(volume: &Volume, op: MountOp) -> Result<Vec<Step>, String> {
         steps
       }
       (Backend::Gvfs { uri }, op) => {
-        let target = match (uri, &volume.mount_point) {
-          (Some(uri), _) => uri.clone(),
-          (None, Some(p)) => path_arg(p),
+        // A mounted one goes by its FUSE path: gio maps it to the mount itself, so a URI
+        // rebuilt here can never miss it.
+        let target = match (&volume.mount_point, uri) {
+          (Some(p), _) if volume.mounted => path_arg(p),
+          (_, Some(uri)) => uri.clone(),
+          (Some(p), None) => path_arg(p),
           (None, None) => return Err(format!("{}: {name}: no location", op.name())),
         };
         let flag = match op {

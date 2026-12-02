@@ -746,6 +746,18 @@ impl Runtime {
           return Some(format!("z: could not start zoxide: {e}"));
         }
       }
+      Command::VolumeSpace(paths) => {
+        for mount_point in paths {
+          let tx = self.tx.clone();
+          let spawned = thread::Builder::new().name("df".into()).spawn(move || {
+            let space = crate::fs::meta::space(&mount_point);
+            let _ = tx.send(Event::VolumeSpace { mount_point, space });
+          });
+          if let Err(e) = spawned {
+            return Some(format!("mounts: could not measure free space: {e}"));
+          }
+        }
+      }
       Command::ScanMounts { home } => {
         let tx = self.tx.clone();
         let spawned = thread::Builder::new().name("mounts".into()).spawn(move || {
@@ -1043,7 +1055,7 @@ pub fn execute_sync(cmd: Command, registry: &PreviewRegistry, limits: PreviewLim
     | Command::CancelJob(_)
     | Command::PauseJob(..) => Vec::new(),
     // Mounting touches the system's devices, so tests hand volumes over as events.
-    Command::ScanMounts { .. } | Command::MountOp { .. } => Vec::new(),
+    Command::ScanMounts { .. } | Command::MountOp { .. } | Command::VolumeSpace(_) => Vec::new(),
     Command::Open(_)
     | Command::BulkEdit { .. }
     | Command::Spawn { .. }

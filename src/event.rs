@@ -127,6 +127,12 @@ pub enum Event {
     path: PathBuf,
     mime: Result<String, String>,
   },
+  /// Free and total bytes of the volume mounted at `mount_point`; `None` when it could not
+  /// be measured.
+  VolumeSpace {
+    mount_point: PathBuf,
+    space: Option<(u64, u64)>,
+  },
   /// Something was mounted or unmounted, or a device plugged in or out.
   MountsChanged,
   /// The volumes, as a scan found them.

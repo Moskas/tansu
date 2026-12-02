@@ -44,6 +44,12 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App) {
   if let Some(r) = cols[2] {
     render_preview(buf, r, app);
   }
+  // The device list has the focus: what it shows of the selected volume fades back.
+  if app.devices.is_some() {
+    for r in [cols[1], cols[2]].into_iter().flatten() {
+      buf.set_style(r, Style::new().add_modifier(Modifier::DIM));
+    }
+  }
 }
 
 fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
@@ -53,6 +59,14 @@ fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
 }
 
 fn render_parent(buf: &mut Buffer, area: Rect, app: &App) {
+  // The devices are above every volume's root. Once entered they stay on the left, with
+  // nothing beside them: nothing is further up.
+  if let Some(view) = &app.devices {
+    return super::devices::draw(buf, area, app, Some(view.index));
+  }
+  if let Some(index) = app.volume_root() {
+    return super::devices::draw(buf, area, app, Some(index));
+  }
   let Some(parent) = app.cwd.parent() else {
     return;
   };
@@ -67,6 +81,9 @@ fn render_parent(buf: &mut Buffer, area: Rect, app: &App) {
 }
 
 fn render_current(buf: &mut Buffer, area: Rect, app: &App) {
+  if app.devices.is_some() {
+    return render_device_root(buf, area, app);
+  }
   if app.visible_len() == 0 {
     match app.dir_state(&app.cwd) {
       Some(DirState::Failed(_)) => placeholder(buf, area, "not accessible", alert_style(app)),
@@ -94,6 +111,9 @@ fn render_current(buf: &mut Buffer, area: Rect, app: &App) {
 }
 
 fn render_preview(buf: &mut Buffer, area: Rect, app: &App) {
+  if app.devices.is_some() {
+    return render_device_entry(buf, area, app);
+  }
   let Some(slot) = &app.preview else {
     return;
   };
@@ -180,6 +200,69 @@ fn render_preview(buf: &mut Buffer, area: Rect, app: &App) {
     Preview::Metadata(rows) => draw_metadata(buf, area, rows, slot.scroll, theme),
     Preview::Listing(listing) => draw_listing(buf, area, listing, slot.scroll, theme),
   }
+}
+
+/// The middle column of the device list: the root of the volume under the cursor, or what is
+/// known of one that is not mounted.
+fn render_device_root(buf: &mut Buffer, area: Rect, app: &App) {
+  let Some(volume) = app.selected_device() else {
+    return;
+  };
+  let theme = &app.config.theme;
+  let mount_point = volume.mount_point.as_deref().filter(|_| volume.mounted);
+  let Some(mount_point) = mount_point else {
+    let rows = super::devices::details(volume, app.config.binary_size_prefix);
+    return draw_metadata(buf, area, &rows, 0, theme);
+  };
+  match app.dir_state(mount_point) {
+    Some(DirState::Loaded(listing)) => {
+      let (entries, selected) = app.preview_entries(listing);
+      if entries.is_empty() {
+        return placeholder(buf, area, "empty", alert_style(app));
+      }
+      draw_list(buf, area, mount_point, &entries, Some(selected), app);
+    }
+    Some(DirState::Failed(_)) => placeholder(buf, area, "not accessible", alert_style(app)),
+    _ => placeholder(buf, area, "...", Style::new().fg(theme.fg.0)),
+  }
+}
+
+/// The right column of the device list: the entry selected in the volume's root, a
+/// directory by its listing and a file by its details (reading it is left for when the
+/// volume is entered).
+fn render_device_entry(buf: &mut Buffer, area: Rect, app: &App) {
+  let Some(entry) = app.device_root_entry() else {
+    return;
+  };
+  let theme = &app.config.theme;
+  if !entry.is_dir() {
+    return draw_metadata(
+      buf,
+      area,
+      &metadata_lines(entry, unread_label(entry)),
+      0,
+      theme,
+    );
+  }
+  match app.dir_state(&entry.path) {
+    Some(DirState::Loaded(listing)) => {
+      let (entries, selected) = app.preview_entries(listing);
+      if entries.is_empty() {
+        return placeholder(buf, area, "empty", alert_style(app));
+      }
+      draw_list(buf, area, &entry.path, &entries, Some(selected), app);
+    }
+    Some(DirState::Failed(_)) => placeholder(buf, area, "not accessible", alert_style(app)),
+    // Not listed on MTP devices, where it would cost a round trip per file.
+    None => {}
+    _ => placeholder(buf, area, "...", Style::new().fg(theme.fg.0)),
+  }
+}
+
+/// The type to show for an entry whose contents were not read: a regular file is just a
+/// "file", since telling text from binary needs its contents.
+pub fn unread_label(entry: &Entry) -> Option<&'static str> {
+  (entry.kind == EntryKind::File && !entry.is_executable()).then_some("file")
 }
 
 /// Metadata for the metadata view, refined by what the content preview found out: the file
@@ -590,7 +673,7 @@ fn draw_row(
 
 /// The selected row's style. Like ranger, the entry's own style in reverse video (its color
 /// becomes the background) unless the theme sets cursor colors, which replace one side each.
-fn cursor_style(base: Style, theme: &Theme) -> Style {
+pub(super) fn cursor_style(base: Style, theme: &Theme) -> Style {
   match (theme.cursor_fg, theme.cursor_bg) {
     (None, None) => base.add_modifier(Modifier::REVERSED),
     (fg, bg) => {

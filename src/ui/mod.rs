@@ -2,6 +2,7 @@
 
 pub mod columns;
 pub mod confirm;
+pub mod devices;
 pub mod devicons;
 pub mod header;
 pub mod help;

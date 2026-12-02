@@ -103,6 +103,26 @@ Closing a tab goes to the next one, or the previous one when it was the last. `q
 closes the tab and quits only when it is the only one; `Q`, `<C-c>` and `:qa` quit right away.
 `uq` reopens closed tabs, the last closed first. `:tab_open N` goes to tab `N`.
 
+## Devices
+
+Devices are the level above `/` and above the root of every other volume. At such a root the
+parent column lists them in place of the directory holding it, grouped as `internal`,
+`removable`, `phone` and `network`. Each row shows the kind's icon, the volume's name, its
+filesystem, its free space (`unmounted` for one that is not), and `⏏` when it can be ejected.
+Volumes of the system (`/boot`, `/nix`, `/var`...) are left out.
+
+`h` at a root moves the cursor into the device list, which stays in the left column: nothing
+is further up. The middle column lists the selected volume's root and the right one previews
+the entry selected there (a file by its details only). The header shows `devices` and the
+status line the volume's filesystem, kind, device and free space. `j`/`k` move between
+volumes, `l` enters one, mounting it first when it is not mounted (automount points mount as
+they are entered), and `<Esc>` goes back. Commands that act on files are refused while the list is shown.
+`:mount`, `:unmount` and `:eject` without an argument act on the selected volume; see
+[Command line](command-line.md).
+
+The list follows what is plugged in, mounted and unmounted. Tabs inside a volume that goes
+away move to the directory holding it.
+
 ## Mouse
 
 Mouse input follows ranger:

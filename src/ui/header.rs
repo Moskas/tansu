@@ -29,9 +29,17 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App) {
     Part::fixed(app.user_host.clone(), user),
     Part::fixed(" ".into(), user),
   ];
-  parts.extend(dir_parts(&app.cwd, &app.cwd_symlinks, path, link));
-  if let Some(entry) = app.selected() {
-    parts.push(Part::shrinkable(sanitize(&entry.name), name));
+  if app.devices.is_some() {
+    // The device list stands above every path: it gets a name of its own.
+    parts.push(Part::fixed("devices ".into(), path));
+    if let Some(volume) = app.selected_device() {
+      parts.push(Part::shrinkable(sanitize(&volume.name), name));
+    }
+  } else {
+    parts.extend(dir_parts(&app.cwd, &app.cwd_symlinks, path, link));
+    if let Some(entry) = app.selected() {
+      parts.push(Part::shrinkable(sanitize(&entry.name), name));
+    }
   }
 
   let tabs = tab_bar(app, area.width);

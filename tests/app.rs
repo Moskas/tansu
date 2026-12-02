@@ -3708,3 +3708,257 @@ fn tabs_leave_a_volume_pulled_out_but_not_an_idle_automount() {
   assert_eq!(app.cwd, work);
   assert_eq!(selected(&app), "alpha");
 }
+
+/// Volumes laid over the fixture: the "root" at `work`, a stick at `work/alpha`, a stick
+/// that is not mounted and a phone at `work/beta`, in the order a scan sorts them.
+fn device_fixture(work: &Path) -> tansu::fs::mounts::Mounts {
+  use tansu::fs::mounts::{Backend, Mounts, Volume, VolumeKind};
+  let root = Volume {
+    kind: VolumeKind::Disk,
+    name: "System".to_string(),
+    mount_point: Some(work.to_path_buf()),
+    fs_type: "btrfs".to_string(),
+    source: "/dev/nvme0n1p2".to_string(),
+    backend: Backend::Block {
+      device: PathBuf::from("/dev/nvme0n1p2"),
+      drive: None,
+    },
+    ..stick_at(work)
+  };
+  let mut spare = stick_at(work);
+  spare.name = "SPARE".to_string();
+  spare.mounted = false;
+  spare.mount_point = None;
+  spare.backend = Backend::Block {
+    device: PathBuf::from("/dev/sdy1"),
+    drive: None,
+  };
+  let phone = Volume {
+    kind: VolumeKind::Phone,
+    name: "Pixel".to_string(),
+    mount_point: Some(work.join("beta")),
+    fs_type: "mtp".to_string(),
+    source: "mtp://Pixel/".to_string(),
+    backend: Backend::Gvfs {
+      uri: Some("mtp://Pixel/".to_string()),
+    },
+    ..stick_at(work)
+  };
+  Mounts {
+    all: Vec::new(),
+    volumes: vec![root, stick_at(&work.join("alpha")), spare, phone],
+  }
+}
+
+#[test]
+fn devices_are_the_level_above_a_volume_root() {
+  let (_tmp, work) = fixture();
+  let mut app = new_app(&work.join("alpha"));
+  app.on_mounts(device_fixture(&work));
+  pump(&mut app);
+  assert_eq!(app.volume_root(), Some(1));
+  // The parent column lists the devices instead of `work`.
+  let screen = render_sized(&app, 240, 12).join("\n");
+  for text in [
+    "internal",
+    "System",
+    "removable",
+    "STICK",
+    "SPARE",
+    "unmounted",
+    "phone",
+  ] {
+    assert!(screen.contains(text), "{text} missing:\n{screen}");
+  }
+
+  press(&mut app, "h");
+  assert_eq!(app.devices.map(|d| d.index), Some(1));
+  assert_eq!(app.cwd, work.join("alpha"));
+  let screen = render_sized(&app, 120, 12);
+  assert!(screen[0].contains("devices STICK"), "{}", screen[0]);
+  // The list stays in the left column; the middle one lists the stick's root.
+  let stick_row = screen[1..].iter().find(|l| l.contains("STICK")).unwrap();
+  assert!(stick_row.starts_with("│ ~ STICK"), "{stick_row}");
+  assert!(
+    screen[2].starts_with("│ internal") && screen[2].contains("a.txt"),
+    "{screen:#?}"
+  );
+  assert!(
+    screen
+      .last()
+      .unwrap()
+      .contains("vfat · removable · /dev/sdx1")
+  );
+  // Nothing is above the devices.
+  press(&mut app, "h");
+  assert!(app.devices.is_some());
+
+  // Headings are skipped: from SPARE the next volume is the phone.
+  press(&mut app, "jj");
+  assert_eq!(app.selected_device().unwrap().name, "Pixel");
+  press(&mut app, "l");
+  assert!(app.devices.is_none());
+  assert_eq!(app.cwd, work.join("beta"));
+
+  // `<Esc>` goes back to where the list was opened from.
+  press(&mut app, "h<Esc>");
+  assert!(app.devices.is_none());
+  assert_eq!(app.cwd, work.join("beta"));
+}
+
+#[test]
+fn the_device_list_mounts_and_refuses_file_operations() {
+  use tansu::fs::mounts::MountOp;
+  let (_tmp, work) = fixture();
+  let mut app = new_app(&work.join("alpha"));
+  app.on_mounts(device_fixture(&work));
+  pump(&mut app);
+  press(&mut app, "h");
+  app.take_commands();
+
+  press(&mut app, "dD");
+  assert!(app.confirm.is_none());
+  assert_eq!(
+    app.message.as_ref().unwrap().text,
+    "delete: not in the device list"
+  );
+  press(&mut app, "yy");
+  assert!(app.buffer.is_none());
+  press(&mut app, ":rename x");
+  press_keys_without_pump(&mut app, "<Enter>");
+  assert_eq!(
+    app.message.as_ref().unwrap().text,
+    "rename: not in the device list"
+  );
+  assert!(app.take_commands().is_empty());
+  assert!(work.join("alpha/a.txt").exists());
+
+  // Entering a volume that is not mounted mounts it.
+  press(&mut app, "j");
+  press_keys_without_pump(&mut app, "l");
+  let commands = app.take_commands();
+  assert!(
+    matches!(
+      commands.as_slice(),
+      [Command::MountOp { op: MountOp::Mount, volume, enter: true, .. }] if volume.name == "SPARE"
+    ),
+    "{commands:?}"
+  );
+  // `:eject` with no argument takes the highlighted volume.
+  press(&mut app, "k");
+  press(&mut app, ":eject");
+  press_keys_without_pump(&mut app, "<Enter>");
+  let commands = app.take_commands();
+  assert!(
+    matches!(
+      commands.as_slice(),
+      [Command::MountOp { op: MountOp::Eject, volume, .. }] if volume.name == "STICK"
+    ),
+    "{commands:?}"
+  );
+}
+
+#[test]
+fn directories_below_a_volume_root_keep_their_parent() {
+  let (_tmp, work) = fixture();
+  let mut app = new_app(&work.join("alpha"));
+  // Only `work` and `work/beta` are volume roots here.
+  let mut mounts = device_fixture(&work);
+  mounts.volumes.remove(1);
+  app.on_mounts(mounts);
+  pump(&mut app);
+  assert_eq!(app.volume_root(), None);
+  press(&mut app, "h");
+  assert!(app.devices.is_none());
+  assert_eq!(app.cwd, work);
+}
+
+#[test]
+fn mtp_devices_skip_counts_git_and_content_previews() {
+  use tansu::fs::mounts::{Backend, Mounts, Volume, VolumeKind};
+  let (_tmp, work) = fixture();
+  let mut app = new_app(&work);
+  app.config.vcs_aware = true;
+  let phone = Volume {
+    kind: VolumeKind::Phone,
+    name: "Pixel".to_string(),
+    fs_type: "mtp".to_string(),
+    source: "mtp://Pixel/".to_string(),
+    backend: Backend::Gvfs {
+      uri: Some("mtp://Pixel/".to_string()),
+    },
+    ..stick_at(&work.join("alpha"))
+  };
+  app.on_mounts(Mounts {
+    all: Vec::new(),
+    volumes: vec![phone],
+  });
+  pump(&mut app);
+  assert!(app.on_mtp_device(&work.join("alpha/a.txt")));
+  assert!(!app.on_mtp_device(&work.join("beta")));
+
+  press_keys_without_pump(&mut app, "l");
+  // Run the listing of the device directory, then look at what its arrival asked for.
+  for cmd in app.take_commands() {
+    if let Command::LoadDir(_) = cmd {
+      for ev in execute_sync(cmd, &PreviewRegistry::with_defaults(), app.config.preview) {
+        app.handle_event(ev);
+      }
+    }
+  }
+  let after = app.take_commands();
+  assert!(
+    !after.iter().any(|c| matches!(
+      c,
+      Command::CountDirs(_) | Command::VcsScan(_) | Command::Preview { .. }
+    )),
+    "{after:?}"
+  );
+  assert_eq!(app.cwd, work.join("alpha"));
+  assert_eq!(selected(&app), "a.txt");
+  let slot = app.preview.as_ref().unwrap();
+  assert!(
+    matches!(&slot.status, PreviewStatus::Ready(p) if matches!(**p, Preview::Metadata(_))),
+    "{:?}",
+    slot.status
+  );
+
+  // With MTP previews on, the contents are read as anywhere else.
+  app.config.mtp_previews = true;
+  press(&mut app, "jk");
+  let slot = app.preview.as_ref().unwrap();
+  assert!(
+    matches!(&slot.status, PreviewStatus::Ready(p) if matches!(**p, Preview::Text { .. })),
+    "{:?}",
+    slot.status
+  );
+}
+
+#[test]
+fn the_columns_beside_a_focused_device_list_are_dimmed() {
+  let (_tmp, work) = fixture();
+  let mut app = new_app(&work.join("alpha"));
+  app.on_mounts(device_fixture(&work));
+  pump(&mut app);
+  let dimmed = |app: &App, text: &str| {
+    let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
+    terminal.draw(|f| tansu::ui::render(f, app)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+    let (x, y) = (0..12)
+      .flat_map(|y| (0..120).map(move |x| (x, y)))
+      .find(|&(x, y)| buf[(x, y)].symbol() == text && buf[(x + 1, y)].symbol() == ".")
+      .unwrap();
+    (
+      buf[(x, y)].modifier.contains(Modifier::DIM),
+      // The first letter of the device list's heading, in the left column.
+      buf[(2, 2)].modifier.contains(Modifier::DIM),
+    )
+  };
+  // `a.txt` (an `a` before a `.`) in the middle column: dimmed only while the device list
+  // has the focus.
+  assert_eq!(dimmed(&app, "a"), (false, false));
+  press(&mut app, "h");
+  assert_eq!(dimmed(&app, "a"), (true, false));
+  press(&mut app, "<Esc>");
+  assert_eq!(dimmed(&app, "a"), (false, false));
+}

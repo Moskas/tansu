@@ -43,6 +43,9 @@ const NO_SEARCH: &str = "no active search; press / to search first";
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// How often the visible directories are checked for changes made by other programs.
 const DIR_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Directories on MTP devices are checked this seldom: each check is a USB round trip,
+/// queued behind everything else the device is asked.
+const MTP_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// Most bytes a text preview reads after being extended by scrolling.
 const EXTENDED_MAX_BYTES: usize = 16 * 1024 * 1024;
 
@@ -169,6 +172,9 @@ pub enum Command {
   RemoveLog(PathBuf),
   /// Record a visit to this directory in the zoxide database.
   ZoxideAdd(PathBuf),
+  /// Measure the free and total space of the volumes mounted at these paths, each on a
+  /// thread of its own; answered by one `Event::VolumeSpace` each.
+  VolumeSpace(Vec<PathBuf>),
   /// Find the volumes that are or could be mounted; answered by `Event::Mounts`. `home` tells
   /// the user's volumes from the system's.
   ScanMounts {
@@ -364,6 +370,42 @@ pub struct Chosen {
 /// Highest tab number; tabs are numbered 1 to 9 so `<A-1>`..`<A-9>` reach each of them.
 const MAX_TABS: usize = 9;
 
+/// The device list shown as the current column: the level above `/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DevicesView {
+  /// The volume under the cursor, in [`App::device_volumes`].
+  pub index: usize,
+}
+
+/// A row of the device list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DeviceRow<'a> {
+  /// The heading of a group of kinds: `internal`, `removable`, `phone`, `network`.
+  Group(&'static str),
+  Volume(&'a Volume),
+}
+
+/// The group of the device list a kind of volume is shown in.
+pub fn device_group(kind: crate::fs::mounts::VolumeKind) -> &'static str {
+  use crate::fs::mounts::VolumeKind;
+  match kind {
+    VolumeKind::Disk => "internal",
+    VolumeKind::Removable | VolumeKind::Optical => "removable",
+    VolumeKind::Phone => "phone",
+    VolumeKind::Network => "network",
+  }
+}
+
+/// The row of `rows` showing the `index`-th volume.
+pub fn device_row_of(rows: &[DeviceRow<'_>], index: usize) -> usize {
+  rows
+    .iter()
+    .enumerate()
+    .filter(|(_, r)| matches!(r, DeviceRow::Volume(_)))
+    .nth(index)
+    .map_or(0, |(i, _)| i)
+}
+
 /// A tab that is not shown, as it was left. Like ranger, a tab has its own directory and
 /// selection; marks, the buffer, the search and the settings are shared.
 #[derive(Debug, Clone)]
@@ -497,6 +539,8 @@ pub struct App {
   select_after_load: Option<(PathBuf, String)>,
   /// When the visible directories were last checked for outside changes.
   last_dir_check: Instant,
+  /// When directories on MTP devices were last checked for changes.
+  last_mtp_check: Instant,
   /// The last left click in the current column (its row and the entry it selected), for
   /// detecting double clicks.
   last_click: Option<(Instant, usize, PathBuf)>,
@@ -516,6 +560,11 @@ pub struct App {
   /// A volume scan is running; `mounts_stale`: something changed since it started.
   mounts_scanning: bool,
   mounts_stale: bool,
+  /// The device list, while it is shown in place of the current directory.
+  pub devices: Option<DevicesView>,
+  /// Free and total bytes of mounted volumes by mount point, and those being measured.
+  volume_space: HashMap<PathBuf, (u64, u64)>,
+  space_pending: HashSet<PathBuf>,
 }
 
 impl App {
@@ -575,6 +624,7 @@ impl App {
       previous_dir: None,
       select_after_load: None,
       last_dir_check: Instant::now(),
+      last_mtp_check: Instant::now(),
       last_click: None,
       current_tab: 1,
       tabs: std::collections::BTreeMap::new(),
@@ -585,6 +635,9 @@ impl App {
       mounts: Mounts::default(),
       mounts_scanning: false,
       mounts_stale: false,
+      devices: None,
+      volume_space: HashMap::new(),
+      space_pending: HashSet::new(),
     };
     app.enter_dir(start, select);
     app
@@ -912,6 +965,7 @@ impl App {
       },
       Event::MimeDetected { path, mime } => self.on_mime_detected(path, mime),
       Event::MountsChanged => self.scan_mounts(),
+      Event::VolumeSpace { mount_point, space } => self.on_volume_space(mount_point, space),
       Event::Mounts(mounts) => self.on_mounts(mounts),
       Event::MountDone {
         op,
@@ -1053,8 +1107,13 @@ impl App {
         // selection rather than by whether the preview has loaded yet. Over a directory
         // listing the wheel moves the cursor like the other columns.
         let over_file = column == 2 && self.selected().is_some_and(|e| !e.is_dir());
-        if column == 0 {
-          self.step_parent(dir);
+        if self.devices.is_some() {
+          self.move_device(dir);
+        } else if column == 0 {
+          // At a volume's root the parent column lists devices, not siblings.
+          if self.volume_root().is_none() {
+            self.step_parent(dir);
+          }
         } else if over_file {
           self.scroll_preview(dir * WHEEL_ROWS);
         } else {
@@ -1097,6 +1156,17 @@ impl App {
     open: bool,
     last_click: Option<(Instant, usize, PathBuf)>,
   ) {
+    if self.devices.is_some() {
+      match column {
+        0 => self.click_device(row, open),
+        1 => self.click_device_root(row, open),
+        _ => {}
+      }
+      return;
+    }
+    if column == 0 && self.volume_root().is_some() {
+      return self.click_device(row, open);
+    }
     match column {
       0 => {
         let Some(parent) = self.cwd.parent().map(Path::to_path_buf) else {
@@ -1195,7 +1265,21 @@ impl App {
       self.run_user_command(&name, &args, &cmd);
       return;
     }
-    match console::parse(line) {
+    let parsed = console::parse(line);
+    // Commands on the selection would act on the directory hidden under the device list.
+    if self.devices.is_some()
+      && let Some(Ok(
+        ConsoleCommand::OpenWith { .. }
+        | ConsoleCommand::Rename(_)
+        | ConsoleCommand::Shell { .. }
+        | ConsoleCommand::Search(_)
+        | ConsoleCommand::Create { .. },
+      )) = &parsed
+    {
+      self.set_error(format!("{name}: not in the device list"));
+      return;
+    }
+    match parsed {
       None => {}
       Some(Err(e)) => self.set_error(e.to_string()),
       Some(Ok(ConsoleCommand::Action(action))) => self.dispatch(action),
@@ -1547,10 +1631,13 @@ impl App {
           .any(|v| v.mounted && v.mount_point.as_ref() == Some(mp))
       })
       .collect();
+    let before = self.selected_device().cloned();
     self.mounts = mounts;
     for mount_point in gone {
       self.leave_mount(&mount_point);
     }
+    self.keep_device_cursor(before);
+    self.measure_volumes();
     self.mounts_scanning = false;
     if std::mem::take(&mut self.mounts_stale) {
       self.scan_mounts();
@@ -1584,7 +1671,11 @@ impl App {
       }
       return;
     }
-    let volume = if target.is_empty() {
+    let volume = if target.is_empty()
+      && let Some(device) = self.selected_device()
+    {
+      Some(device.clone())
+    } else if target.is_empty() {
       if op == MountOp::Mount {
         self.set_error("mount: name a device, mount point, volume or URI");
         return;
@@ -1667,7 +1758,10 @@ impl App {
     result: Result<Option<PathBuf>, String>,
     mounts: Mounts,
   ) {
+    let before = self.selected_device().cloned();
     self.mounts = mounts;
+    self.keep_device_cursor(before);
+    self.measure_volumes();
     let name = crate::fs::entry::sanitize(&volume.name);
     let at = match result {
       Err(e) => {
@@ -1710,6 +1804,266 @@ impl App {
         .file_name()
         .map(|n| crate::fs::entry::sanitize(&n.to_string_lossy()));
       self.enter_dir(parent, name);
+    }
+  }
+
+  // ---- the device list ----
+  //
+  // Devices are the level above `/` and above the root of every other volume: there the
+  // parent column lists them, and `h` makes the list the current column. The current
+  // directory stays where it was underneath, so nothing outside the list sees a fake path;
+  // what acts on the selection is refused while the list is shown.
+
+  /// The volumes the device list shows: all but the system's (`/boot`, `/nix`...), the root
+  /// first, then by kind.
+  pub fn device_volumes(&self) -> Vec<&Volume> {
+    self.mounts.volumes.iter().filter(|v| !v.system).collect()
+  }
+
+  /// The device list's rows: a heading before each group of kinds, then its volumes.
+  pub fn device_rows(&self) -> Vec<DeviceRow<'_>> {
+    let mut rows = Vec::new();
+    let mut group = None;
+    for volume in self.device_volumes() {
+      let g = device_group(volume.kind);
+      if group != Some(g) {
+        group = Some(g);
+        rows.push(DeviceRow::Group(g));
+      }
+      rows.push(DeviceRow::Volume(volume));
+    }
+    rows
+  }
+
+  /// When the current directory is the root of a volume in the device list (`/` included),
+  /// that volume's index in [`App::device_volumes`]. The parent column then lists devices.
+  pub fn volume_root(&self) -> Option<usize> {
+    self
+      .device_volumes()
+      .iter()
+      .position(|v| v.mounted && v.mount_point.as_ref() == Some(&self.cwd))
+  }
+
+  /// The volume under the device list's cursor, while the list is shown.
+  pub fn selected_device(&self) -> Option<&Volume> {
+    let index = self.devices.as_ref()?.index;
+    self.device_volumes().get(index).copied()
+  }
+
+  /// Whether `path` is on an MTP device: a phone, tablet, camera or player (MTP, PTP, AFC,
+  /// all of the [`crate::fs::mounts::VolumeKind::Phone`] kind). The device answers one
+  /// request at a time, each
+  /// a USB round trip, so work that is cheap on a disk (item counts, git markers, previews)
+  /// is skipped there.
+  pub fn on_mtp_device(&self, path: &Path) -> bool {
+    self
+      .mounts
+      .volume_of(path)
+      .is_some_and(|v| v.kind == crate::fs::mounts::VolumeKind::Phone)
+  }
+
+  /// Free and total bytes of the volume mounted at `mount_point`, once measured.
+  pub fn volume_space(&self, mount_point: &Path) -> Option<(u64, u64)> {
+    self.volume_space.get(mount_point).copied()
+  }
+
+  /// Shows the device list with the cursor on the `index`-th volume.
+  fn open_devices(&mut self, index: usize) {
+    self.keymap.reset();
+    self.devices = Some(DevicesView { index });
+    self.measure_volumes();
+    self.device_moved();
+  }
+
+  /// Leaves the device list for the current directory.
+  fn close_devices(&mut self) {
+    self.devices = None;
+    self.refresh_preview();
+  }
+
+  fn move_device(&mut self, delta: isize) {
+    let len = self.device_volumes().len();
+    if let Some(view) = &mut self.devices
+      && len > 0
+    {
+      view.index = view.index.saturating_add_signed(delta).min(len - 1);
+    }
+    self.device_moved();
+  }
+
+  /// Lists the root of the volume under the cursor for the preview column. A volume that is
+  /// not mounted is never touched: listing an automount point would mount it.
+  fn device_moved(&mut self) {
+    let Some(volume) = self.selected_device() else {
+      return;
+    };
+    if volume.mounted
+      && let Some(mount_point) = volume.mount_point.clone()
+    {
+      self.request_dir(&mount_point, false);
+    }
+    // The right column previews the root's selected directory, but not on MTP devices,
+    // where each listing is a USB round trip per file.
+    if let Some(entry) = self.device_root_entry().filter(|e| e.is_dir())
+      && !self.on_mtp_device(&entry.path)
+    {
+      let path = entry.path.clone();
+      self.request_dir(&path, false);
+    }
+  }
+
+  /// The entry selected in the root of the volume under the device list's cursor, as the
+  /// middle column shows it, once that root is listed.
+  pub fn device_root_entry(&self) -> Option<&Entry> {
+    let volume = self.selected_device().filter(|v| v.mounted)?;
+    let listing = self.listing(volume.mount_point.as_deref()?)?;
+    let (entries, selected) = self.preview_entries(listing);
+    entries.get(selected).copied()
+  }
+
+  /// `l` on a device: enters it, mounting it first when needed.
+  fn open_device(&mut self) {
+    let Some(volume) = self.selected_device().cloned() else {
+      return;
+    };
+    match (&volume.mount_point, volume.mounted, &volume.backend) {
+      (Some(mount_point), true, _) | (Some(mount_point), false, Backend::Automount) => {
+        self.enter_dir(mount_point.clone(), None);
+      }
+      _ => self.start_mount(MountOp::Mount, volume),
+    }
+  }
+
+  /// Asks for the free space of the mounted volumes not being measured already, each on a
+  /// thread of its own, so a dead network share holds up only itself.
+  fn measure_volumes(&mut self) {
+    let paths: Vec<PathBuf> = self
+      .device_volumes()
+      .into_iter()
+      .filter(|v| v.mounted)
+      .filter_map(|v| v.mount_point.clone())
+      .filter(|p| !self.space_pending.contains(p))
+      .collect();
+    if paths.is_empty() {
+      return;
+    }
+    self.space_pending.extend(paths.iter().cloned());
+    self.commands.push(Command::VolumeSpace(paths));
+  }
+
+  pub fn on_volume_space(&mut self, mount_point: PathBuf, space: Option<(u64, u64)>) {
+    self.space_pending.remove(&mount_point);
+    match space {
+      Some(space) => {
+        self.volume_space.insert(mount_point, space);
+      }
+      None => {
+        self.volume_space.remove(&mount_point);
+      }
+    }
+  }
+
+  /// Handles `action` while the device list is shown. Returns whether the usual handling
+  /// should follow: for actions that do not touch the selection (tabs, help, quitting...).
+  fn device_action(&mut self, action: Action) -> bool {
+    let page = self.rows.max(1) as isize;
+    match action {
+      Action::MoveUp => self.move_device(-1),
+      Action::MoveDown => self.move_device(1),
+      Action::HalfPageUp => self.move_device(-(page / 2).max(1)),
+      Action::HalfPageDown => self.move_device((page / 2).max(1)),
+      Action::PageUp => self.move_device(-page),
+      Action::PageDown => self.move_device(page),
+      Action::MoveTop => self.move_device(isize::MIN / 2),
+      Action::MoveBottom => self.move_device(isize::MAX / 2),
+      Action::Open => self.open_device(),
+      // Nothing is above the devices.
+      Action::GoParent => {}
+      Action::ClearSearch => self.close_devices(),
+      Action::Reload => {
+        self.scan_mounts();
+        self.space_pending.clear();
+        self.measure_volumes();
+      }
+      Action::GoHome
+      | Action::PromptCd
+      | Action::PromptZ
+      | Action::ToggleHidden
+      | Action::Sort(_)
+      | Action::Tasks
+      | Action::ToggleHelp
+      | Action::CommandLine
+      | Action::TabNew
+      | Action::TabClose
+      | Action::TabNext
+      | Action::TabPrev
+      | Action::TabRestore
+      | Action::TabOpen(_)
+      | Action::Quit
+      | Action::QuitAll => return true,
+      other => self.set_error(format!("{}: not in the device list", other.name())),
+    }
+    false
+  }
+
+  /// A click on `row` of the middle column while the device list is shown, which lists the
+  /// selected volume's root: enters the volume there, as a click in a preview does.
+  fn click_device_root(&mut self, row: usize, open: bool) {
+    let Some(mount_point) = self
+      .selected_device()
+      .filter(|v| v.mounted)
+      .and_then(|v| v.mount_point.clone())
+    else {
+      return;
+    };
+    let Some(listing) = self.listing(&mount_point).cloned() else {
+      return;
+    };
+    let (entries, selected) = self.preview_entries(&listing);
+    if let Some(entry) = passive_hit(&entries, selected, self.rows, row) {
+      let entry = entry.clone();
+      self.click_passive(&mount_point, &entry, open);
+    }
+  }
+
+  /// A click on `row` of the device list, always drawn in the left column; `open` for a right
+  /// click, which enters the volume.
+  fn click_device(&mut self, row: usize, open: bool) {
+    let rows = self.device_rows();
+    let selected = match &self.devices {
+      Some(view) => Some(view.index),
+      None => self.volume_root(),
+    };
+    let selected_row = device_row_of(&rows, selected.unwrap_or(0));
+    let offset = passive_offset(selected_row, rows.len(), self.rows);
+    let Some(DeviceRow::Volume(volume)) = rows.get(offset + row) else {
+      return;
+    };
+    let volume = (*volume).clone();
+    let Some(index) = self.device_volumes().iter().position(|v| v.same(&volume)) else {
+      return;
+    };
+    if self.devices.is_none() {
+      self.open_devices(index);
+    } else if let Some(view) = &mut self.devices {
+      view.index = index;
+      self.device_moved();
+    }
+    if open {
+      self.open_device();
+    }
+  }
+
+  /// Keeps the device list's cursor on the same volume when the list changes, or near where
+  /// it was when that volume is gone.
+  fn keep_device_cursor(&mut self, before: Option<Volume>) {
+    let len = self.device_volumes().len();
+    let found = before.and_then(|b| self.device_volumes().iter().position(|v| v.same(&b)));
+    if let Some(view) = &mut self.devices {
+      view.index = found.unwrap_or(view.index).min(len.saturating_sub(1));
+    }
+    if self.devices.is_some() {
+      self.device_moved();
     }
   }
 
@@ -2876,6 +3230,7 @@ impl App {
   /// made outside tansu; the ones that changed are listed again.
   pub fn check_dirs(&mut self) {
     self.last_dir_check = Instant::now();
+    let check_mtp = self.last_mtp_check.elapsed() >= MTP_CHECK_INTERVAL;
     let mut paths = vec![self.cwd.clone()];
     paths.extend(self.cwd.parent().map(Path::to_path_buf));
     paths.extend(
@@ -2887,11 +3242,15 @@ impl App {
     let dirs: Vec<_> = paths
       .into_iter()
       .filter(|p| !self.pending_dirs.contains(p))
+      .filter(|p| check_mtp || !self.on_mtp_device(p))
       .filter_map(|p| match self.dirs.get(&p) {
         Some(DirState::Loaded(listing)) => Some((p, listing.mtime)),
         _ => None,
       })
       .collect();
+    if check_mtp {
+      self.last_mtp_check = Instant::now();
+    }
     if !dirs.is_empty() {
       self.commands.push(Command::CheckDirs(dirs));
     }
@@ -2924,6 +3283,9 @@ impl App {
 
   pub fn dispatch(&mut self, action: Action) {
     self.message = None;
+    if self.devices.is_some() && !self.device_action(action) {
+      return;
+    }
     let page = self.rows.max(1) as isize;
     match action {
       Action::MoveUp => self.move_cursor(-1),
@@ -3056,6 +3418,11 @@ impl App {
   }
 
   fn go_parent(&mut self) {
+    // The devices are the level above the root of every volume.
+    if let Some(index) = self.volume_root() {
+      self.open_devices(index);
+      return;
+    }
     let Some(parent) = self.cwd.parent().map(Path::to_path_buf) else {
       return;
     };
@@ -3318,6 +3685,7 @@ impl App {
   /// under the cursor. Cached listings show immediately; a fresh listing is always requested
   /// so the view does not go stale.
   fn show_dir(&mut self, path: PathBuf, select: Option<String>) {
+    self.devices = None;
     if let Some(e) = self.selected() {
       let name = e.name.clone();
       self.remembered.insert(self.cwd.clone(), name);
@@ -3469,7 +3837,8 @@ impl App {
         self.sort_listing(&mut listing);
         self.counts.insert(path.clone(), listing.count());
         self.request_vcs(&listing);
-        let subdirs: Vec<PathBuf> = if is_cwd {
+        // Counting lists every subdirectory: on an MTP device, a USB round trip per file in them.
+        let subdirs: Vec<PathBuf> = if is_cwd && !self.on_mtp_device(&path) {
           listing
             .entries
             .iter()
@@ -3499,6 +3868,10 @@ impl App {
         }
       }
     }
+    // A volume's root arrived: the right column wants its selected directory next.
+    if self.devices.is_some() {
+      self.device_moved();
+    }
     let previewing = self.preview.as_ref().is_some_and(|p| p.path == path);
     if is_cwd || previewing {
       self.refresh_preview();
@@ -3510,7 +3883,7 @@ impl App {
 
   /// Queues a VCS scan for a freshly loaded listing.
   fn request_vcs(&mut self, listing: &DirListing) {
-    if !self.config.vcs_aware {
+    if !self.config.vcs_aware || self.on_mtp_device(&listing.path) {
       return;
     }
     let subdirs = listing
@@ -3547,6 +3920,17 @@ impl App {
     {
       self.preview = Some(PreviewSlot {
         status: PreviewStatus::Ready(Arc::new(Preview::Directory(listing))),
+        ..PreviewSlot::new(entry.path, stamp, cells)
+      });
+      self.cancel_preview();
+      return;
+    }
+    // Reading a file on an MTP device downloads it: its details stand in for its contents.
+    if !entry.is_dir() && !self.config.mtp_previews && self.on_mtp_device(&entry.path) {
+      let label = crate::ui::columns::unread_label(&entry);
+      let rows = crate::preview::metadata_lines(&entry, label);
+      self.preview = Some(PreviewSlot {
+        status: PreviewStatus::Ready(Arc::new(Preview::Metadata(rows))),
         ..PreviewSlot::new(entry.path, stamp, cells)
       });
       self.cancel_preview();

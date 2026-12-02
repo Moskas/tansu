@@ -59,6 +59,12 @@ update_title = false
 # them. Checked once a second; changes to the contents of existing files are not noticed.
 auto_refresh = true
 
+# Preview the contents of files on MTP devices (phones, tablets, cameras, players). Off, they
+# show their details, since reading a file there downloads it. Item counts and git markers
+# are always skipped on them, and their directories are checked for changes every 10
+# seconds instead of every second.
+mtp_previews = false
+
 [preview]
 max_bytes = 65536     # bytes read from a file for the text preview
 max_lines = 300       # lines kept from a text preview
@@ -118,6 +124,11 @@ vcs_diverged = "lightmagenta"
 vcs_info = "lightblue"
 vcs_date = "lightcyan"
 vcs_commit = "lightyellow"
+device_disk = "lightblue"      # device list icons by kind of volume
+device_removable = "yellow"
+device_phone = "lightgreen"
+device_network = "lightmagenta"
+device_eject = "lightblue"     # the ⏏ marker on volumes that can be ejected
 
 # Key notation follows vim: plain characters, sequences ("gg"), and <...> for special
 # keys and modifiers (<C-d>, <A-x>, <S-Tab>, <Enter>, <Esc>, <Space>, <lt>, <F5>).
