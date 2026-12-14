@@ -36,6 +36,9 @@
 
         tansu-unwrapped = naersk'.buildPackage {
           src = ./.;
+          meta = {
+            mainProgram = "tansu";
+          };
         };
 
         # tansu with the preview tools on PATH. They are appended, so programs the user
